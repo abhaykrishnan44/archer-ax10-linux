@@ -1,0 +1,14 @@
+backups/
+stock/
+tftp/
+src_gpl/
+build_*/
+rootfs_*/
+pkg_cache/
+src/ax10/target/
+__pycache__/
+*.pyc
+*.bin
+*.sqfs
+*.squashfs
+*.log

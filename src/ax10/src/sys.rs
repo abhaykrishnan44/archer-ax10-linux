@@ -1,0 +1,279 @@
+//! System telemetry, process list, services, WoL, LEDs, NTP, and bcmTag v7 firmware verification.
+use crate::crypto::brcm_crc32;
+use std::collections::VecDeque;
+use std::fs;
+use std::net::UdpSocket;
+use std::process::Command;
+
+pub struct Stats {
+    prev_total: u64,
+    prev_idle: u64,
+    prev_rx: u64,
+    prev_tx: u64,
+    prev_t: f64,
+    pub cpu_pct: u32,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    pub cpu_hist: VecDeque<u32>,
+    pub rx_hist: VecDeque<u64>,
+    pub tx_hist: VecDeque<u64>,
+}
+
+impl Stats {
+    pub fn new() -> Self {
+        Self {
+            prev_total: 0,
+            prev_idle: 0,
+            prev_rx: 0,
+            prev_tx: 0,
+            prev_t: 0.0,
+            cpu_pct: 0,
+            rx_bps: 0,
+            tx_bps: 0,
+            cpu_hist: VecDeque::with_capacity(120),
+            rx_hist: VecDeque::with_capacity(120),
+            tx_hist: VecDeque::with_capacity(120),
+        }
+    }
+
+    pub fn sample(&mut self, iface: &str) {
+        if let Ok(s) = fs::read_to_string("/proc/stat") {
+            if let Some(line) = s.lines().next() {
+                let nums: Vec<u64> = line
+                    .split_whitespace()
+                    .skip(1)
+                    .filter_map(|x| x.parse().ok())
+                    .collect();
+                if nums.len() >= 4 {
+                    let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
+                    let total: u64 = nums.iter().sum();
+                    if self.prev_total > 0 && total > self.prev_total {
+                        let dt = total - self.prev_total;
+                        let di = idle.saturating_sub(self.prev_idle);
+                        self.cpu_pct = (((dt - di) * 100) / dt) as u32;
+                    }
+                    self.prev_total = total;
+                    self.prev_idle = idle;
+                }
+            }
+        }
+
+        let now = uptime_secs();
+        let (rx, tx) = net_bytes(iface);
+        if self.prev_t > 0.0 && now > self.prev_t {
+            let dt = now - self.prev_t;
+            self.rx_bps = ((rx.saturating_sub(self.prev_rx)) as f64 / dt) as u64;
+            self.tx_bps = ((tx.saturating_sub(self.prev_tx)) as f64 / dt) as u64;
+        }
+        self.prev_rx = rx;
+        self.prev_tx = tx;
+        self.prev_t = now;
+
+        if self.cpu_hist.len() >= 120 { self.cpu_hist.pop_front(); }
+        self.cpu_hist.push_back(self.cpu_pct);
+        if self.rx_hist.len() >= 120 { self.rx_hist.pop_front(); }
+        self.rx_hist.push_back(self.rx_bps);
+        if self.tx_hist.len() >= 120 { self.tx_hist.pop_front(); }
+        self.tx_hist.push_back(self.tx_bps);
+    }
+}
+
+pub fn uptime_secs() -> f64 {
+    fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0.0)
+}
+
+pub fn loadavg() -> String {
+    fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().map(String::from))
+        .unwrap_or_else(|| "0.00".into())
+}
+
+pub fn meminfo() -> (u64, u64) {
+    let Ok(s) = fs::read_to_string("/proc/meminfo") else { return (0, 262144); };
+    let mut total = 0u64;
+    let mut avail = 0u64;
+    let mut free = 0u64;
+    let mut buf = 0u64;
+    let mut cached = 0u64;
+    for line in s.lines() {
+        let mut it = line.split_whitespace();
+        let k = it.next().unwrap_or("");
+        let v: u64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        match k {
+            "MemTotal:" => total = v,
+            "MemAvailable:" => avail = v,
+            "MemFree:" => free = v,
+            "Buffers:" => buf = v,
+            "Cached:" => cached = v,
+            _ => {}
+        }
+    }
+    let a = if avail > 0 { avail } else { free + buf + cached };
+    (total.saturating_sub(a) / 1024, total / 1024)
+}
+
+pub fn net_bytes(iface: &str) -> (u64, u64) {
+    let Ok(s) = fs::read_to_string("/proc/net/dev") else { return (0, 0); };
+    let want = format!("{iface}:");
+    for line in s.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix(&want) {
+            let n: Vec<u64> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            if n.len() >= 9 {
+                return (n[0], n[8]);
+            }
+        }
+    }
+    (0, 0)
+}
+
+pub fn conntrack_count() -> u64 {
+    fs::read_to_string("/proc/sys/net/netfilter/nf_conntrack_count")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+pub fn ports_info() -> Vec<(&'static str, bool, i32)> {
+    // Archer AX10 v2: eth0 = WAN, eth4..eth1 = LAN1..LAN4
+    let map = [
+        ("WAN", "eth0"),
+        ("LAN1", "eth4"),
+        ("LAN2", "eth3"),
+        ("LAN3", "eth2"),
+        ("LAN4", "eth1"),
+    ];
+    let mut out = Vec::with_capacity(5);
+    for (label, ifname) in map {
+        let carrier = fs::read_to_string(format!("/sys/class/net/{ifname}/carrier"))
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false);
+        let speed = fs::read_to_string(format!("/sys/class/net/{ifname}/speed"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(if carrier { 1000 } else { 0 });
+        out.push((label, carrier, speed));
+    }
+    out
+}
+
+pub fn run(prog: &str, args: &[&str]) -> String {
+    Command::new(prog)
+        .args(args)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default()
+}
+
+pub fn run_ok(prog: &str, args: &[&str]) -> bool {
+    Command::new(prog)
+        .args(args)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn pid_running(name: &str) -> bool {
+    run_ok("pidof", &[name])
+}
+
+pub fn procs_list() -> Vec<(u32, String, String)> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir("/proc") else { return out; };
+    for e in rd.flatten() {
+        let s = e.file_name().to_string_lossy().to_string();
+        let Ok(pid) = s.parse::<u32>() else { continue; };
+        let cmd = fs::read_to_string(format!("/proc/{pid}/cmdline"))
+            .unwrap_or_default()
+            .replace('\0', " ")
+            .trim()
+            .to_string();
+        let name = fs::read_to_string(format!("/proc/{pid}/comm"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if !name.is_empty() {
+            out.push((pid, name, if cmd.is_empty() { String::new() } else { cmd }));
+        }
+    }
+    out.sort_by_key(|x| x.0);
+    out
+}
+
+pub fn send_wol(mac: &str) -> Result<(), String> {
+    let clean: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if clean.len() != 12 {
+        return Err("invalid MAC address".into());
+    }
+    let mut m = [0u8; 6];
+    for i in 0..6 {
+        m[i] = u8::from_str_radix(&clean[2*i..2*i+2], 16).map_err(|_| "bad MAC")?;
+    }
+    let mut pkt = vec![0xffu8; 6];
+    for _ in 0..16 {
+        pkt.extend_from_slice(&m);
+    }
+    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    sock.set_broadcast(true).map_err(|e| e.to_string())?;
+    sock.send_to(&pkt, "255.255.255.255:9").map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn set_leds(on: bool) {
+    let mode = if on { "on" } else { "off" };
+    if std::path::Path::new("/usr/sbin/ledcli").exists() {
+        let _ = run("ledcli", &[if on { "NIGHT_OFF" } else { "NIGHT_ON" }]);
+    }
+    if let Ok(rd) = fs::read_dir("/sys/class/leds") {
+        for e in rd.flatten() {
+            let p = e.path().join("brightness");
+            let _ = fs::write(p, if on { "1" } else { "0" });
+        }
+    }
+    let _ = mode;
+}
+
+/// Validate a Broadcom bcmTag v7 firmware image for Archer AX10 v2 (TP6750_AX1500V1).
+pub fn verify_bcmtag_image(data: &[u8]) -> Result<String, String> {
+    const TAG_LEN: usize = 256;
+    const MAX_IMAGE: usize = 0xEC0000; // os-image partition = 14.75 MB
+    if data.len() <= TAG_LEN || data.len() > MAX_IMAGE {
+        return Err(format!("invalid size {} (max {MAX_IMAGE})", data.len()));
+    }
+    let tag = &data[..TAG_LEN];
+    let cstr = |s: &[u8]| -> String {
+        let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+        String::from_utf8_lossy(&s[..end]).to_string()
+    };
+    let ver = cstr(&tag[0x00..0x04]);
+    let chip = cstr(&tag[0x26..0x2C]);
+    let board = cstr(&tag[0x2C..0x3C]);
+    if ver != "7" { return Err(format!("unexpected tag version '{ver}'")); }
+    if chip != "63178" { return Err(format!("wrong chip '{chip}' (expected 63178)")); }
+    if board != "TP6750_AX1500V1" {
+        return Err(format!("wrong board '{board}' (expected TP6750_AX1500V1)"));
+    }
+    let total_len: usize = cstr(&tag[0x3E..0x48]).parse().map_err(|_| "bad total_len")?;
+    let rlen: usize = cstr(&tag[0x6A..0x74]).parse().map_err(|_| "bad rootfs_len")?;
+    let klen: usize = cstr(&tag[0x80..0x8A]).parse().map_err(|_| "bad kernel_len")?;
+    let dlen: usize = cstr(&tag[0xBA..0xC4]).parse().map_err(|_| "bad dtb_len")?;
+    if TAG_LEN + total_len > data.len() || rlen + klen + dlen != total_len {
+        return Err("image length mismatch".into());
+    }
+    let u32le = |off: usize| u32::from_le_bytes([tag[off], tag[off+1], tag[off+2], tag[off+3]]);
+    let mut hdr = tag[..0xEC].to_vec();
+    if brcm_crc32(&hdr) != u32le(0xEC) {
+        return Err("header CRC32 mismatch".into());
+    }
+    hdr.clear();
+    let payload = &data[TAG_LEN..TAG_LEN + total_len];
+    if brcm_crc32(payload) != u32le(0xD8) { return Err("image CRC32 mismatch".into()); }
+    if brcm_crc32(&payload[..rlen]) != u32le(0xDC) { return Err("rootfs CRC32 mismatch".into()); }
+    if brcm_crc32(&payload[rlen..rlen+klen]) != u32le(0xE0) { return Err("kernel CRC32 mismatch".into()); }
+    if brcm_crc32(&payload[rlen+klen..total_len]) != u32le(0xE4) { return Err("DTB CRC32 mismatch".into()); }
+    Ok(format!("board={board} chip={chip} rootfs={rlen} kernel={klen} dtb={dlen} total={total_len}"))
+}

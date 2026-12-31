@@ -1,0 +1,246 @@
+//! Persistent key-value config store backed by `nvrammanager` (`icons` 128 KB partition).
+//! Keeps stock `user-config` untouched so reverting to TP-Link 1.3.12 stays clean.
+use std::collections::BTreeMap;
+use std::fs;
+use std::process::Command;
+
+pub const PART_NAME: &str = "icons";
+pub const TMP_CFG: &str = "/tmp/ax10.cfg";
+pub const MAGIC: &str = "AX10CFG1\n";
+
+/// Profile keys saved across 4 switchable slots (`prof.0` .. `prof.3`).
+pub const PROF_KEYS: &[&str] = &[
+    "sys.mode",
+    "lan.ip", "lan.gw", "lan.dns", "lan.dhcp", "lan.ipv6",
+    "wan.proto", "wan.ip", "wan.gw", "wan.dns", "wan.ppp_user", "wan.ppp_pass", "wan.ipv6",
+    "wifi.2.on", "wifi.2.ssid", "wifi.2.key", "wifi.2.sec", "wifi.2.ch", "wifi.2.bw", "wifi.2.txpwr",
+    "wifi.5.on", "wifi.5.ssid", "wifi.5.key", "wifi.5.sec", "wifi.5.ch", "wifi.5.bw", "wifi.5.txpwr",
+    "wifi.country", "wifi.roam", "wifi.md", "wifi.iot.on", "wifi.iot.ssid", "wifi.iot.key",
+    "ext.band", "ext.ssid", "ext.key", "ext.sec",
+    "dns.ap", "dns.adblock", "usteer.on",
+];
+
+pub struct Store {
+    pub map: BTreeMap<String, String>,
+    pub saved: bool,
+}
+
+impl Store {
+    pub fn defaults() -> BTreeMap<String, String> {
+        let mut m = BTreeMap::new();
+        let d = |m: &mut BTreeMap<String, String>, k: &str, v: &str| {
+            m.insert(k.to_string(), v.to_string());
+        };
+        d(&mut m, "sys.name", "ax10");
+        d(&mut m, "sys.mode", "ap"); // ap | router | extender
+        d(&mut m, "sys.tz", "UTC");
+        d(&mut m, "sys.led", "1");
+        d(&mut m, "admin.user", "admin");
+        d(&mut m, "lan.ip", "192.168.0.1/24");
+        d(&mut m, "lan.gw", "192.168.0.1");
+        d(&mut m, "lan.dns", "192.168.0.1");
+        d(&mut m, "lan.dhcp", "0");
+        d(&mut m, "lan.ipv6", "1");
+        d(&mut m, "lan.leases", "");
+        d(&mut m, "wan.proto", "dhcp"); // dhcp | static | pppoe
+        d(&mut m, "wan.ip", "");
+        d(&mut m, "wan.gw", "");
+        d(&mut m, "wan.dns", "");
+        d(&mut m, "wan.ppp_user", "");
+        d(&mut m, "wan.ppp_pass", "");
+        d(&mut m, "wan.ipv6", "1");
+        d(&mut m, "wifi.country", "IN");
+        d(&mut m, "wifi.2.on", "1");
+        d(&mut m, "wifi.2.ssid", "AX10_2G");
+        d(&mut m, "wifi.2.key", "");
+        d(&mut m, "wifi.2.sec", "wpa2");
+        d(&mut m, "wifi.2.ch", "auto");
+        d(&mut m, "wifi.2.bw", "20");
+        d(&mut m, "wifi.2.txpwr", "100");
+        d(&mut m, "wifi.5.on", "1");
+        d(&mut m, "wifi.5.ssid", "AX10_5G");
+        d(&mut m, "wifi.5.key", "");
+        d(&mut m, "wifi.5.sec", "wpa2");
+        d(&mut m, "wifi.5.ch", "auto");
+        d(&mut m, "wifi.5.bw", "80");
+        d(&mut m, "wifi.5.txpwr", "100");
+        d(&mut m, "wifi.roam", "1");
+        d(&mut m, "wifi.md", "4f50");
+        d(&mut m, "wifi.iot.on", "0");
+        d(&mut m, "wifi.iot.ssid", "");
+        d(&mut m, "wifi.iot.key", "");
+        d(&mut m, "ext.band", "5");
+        d(&mut m, "ext.ssid", "");
+        d(&mut m, "ext.key", "");
+        d(&mut m, "ext.sec", "wpa2");
+        d(&mut m, "dns.up", "cloudflare");
+        d(&mut m, "dns.ap", "0");
+        d(&mut m, "dns.intercept", "0");
+        d(&mut m, "dns.adblock", "0");
+        d(&mut m, "dns.urls", "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt\nhttps://raw.githubusercontent.com/StevenBlack/hosts/master/hosts");
+        d(&mut m, "dns.black", "");
+        d(&mut m, "dns.white", "");
+        d(&mut m, "usteer.on", "1");
+        d(&mut m, "usteer.port", "16720");
+        d(&mut m, "ddns.on", "0");
+        d(&mut m, "ddns.url", "");
+        d(&mut m, "ddns.interval", "1800");
+        d(&mut m, "wg.on", "0");
+        d(&mut m, "wg.port", "51820");
+        d(&mut m, "wg.addr", "10.9.0.1/24");
+        d(&mut m, "wg.priv", "");
+        d(&mut m, "wg.pub", "");
+        d(&mut m, "wg.peers", "");
+        d(&mut m, "ssh.on", "1");
+        d(&mut m, "ssh.keys", "");
+        d(&mut m, "ssh.pwauth", "1");
+        d(&mut m, "cron.jobs", "");
+        d(&mut m, "wol.hosts", "");
+        d(&mut m, "ntp.servers", "0.pool.ntp.org 1.pool.ntp.org");
+        m
+    }
+
+    pub fn load() -> Self {
+        let mut map = Self::defaults();
+        let _ = Command::new("nvrammanager")
+            .args(["-r", TMP_CFG, "-p", PART_NAME])
+            .output();
+        let mut saved = false;
+        if let Ok(raw) = fs::read_to_string(TMP_CFG) {
+            if let Some(body) = raw.strip_prefix(MAGIC) {
+                saved = true;
+                for line in body.lines() {
+                    if let Some((k, v)) = line.split_once('=') {
+                        map.insert(k.to_string(), unesc(v));
+                    }
+                }
+            }
+        }
+        Self { map, saved }
+    }
+
+    pub fn serialize(&self) -> String {
+        let mut out = String::from(MAGIC);
+        for (k, v) in &self.map {
+            out.push_str(k);
+            out.push('=');
+            out.push_str(&esc(v));
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        let data = self.serialize();
+        if data.len() > 120 * 1024 {
+            return Err("config exceeds 120 KB partition limit".into());
+        }
+        fs::write(TMP_CFG, &data).map_err(|e| e.to_string())?;
+        let st = Command::new("nvrammanager")
+            .args(["-w", TMP_CFG, "-p", PART_NAME])
+            .output();
+        match st {
+            Ok(o) if o.status.success() => {
+                self.saved = true;
+                Ok(())
+            }
+            Ok(o) => {
+                // Keep TMP_CFG for local/dev inspection
+                Err(format!(
+                    "nvrammanager write failed: {}",
+                    String::from_utf8_lossy(&o.stderr)
+                ))
+            }
+            Err(_) => {
+                self.saved = false;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn get(&self, k: &str) -> &str {
+        self.map.get(k).map(String::as_str).unwrap_or("")
+    }
+
+    pub fn set(&mut self, k: &str, v: &str) {
+        self.map.insert(k.to_string(), v.to_string());
+    }
+
+    pub fn is_setup(&self) -> bool {
+        !self.get("admin.hash").is_empty()
+    }
+
+    pub fn factory_reset(&mut self) -> Result<(), String> {
+        self.map = Self::defaults();
+        self.save()
+    }
+
+    pub fn save_profile(&mut self, slot: usize, name: &str) -> Result<(), String> {
+        if slot >= 4 {
+            return Err("slot must be 0..3".into());
+        }
+        let prefix = format!("prof.{slot}.");
+        self.set(&format!("{prefix}name"), name);
+        let mut snap = String::new();
+        for &k in PROF_KEYS {
+            if let Some(v) = self.map.get(k) {
+                snap.push_str(k);
+                snap.push('=');
+                snap.push_str(&esc(v));
+                snap.push('\n');
+            }
+        }
+        self.set(&format!("{prefix}data"), &snap);
+        self.save()
+    }
+
+    pub fn apply_profile(&mut self, slot: usize) -> Result<(), String> {
+        if slot >= 4 {
+            return Err("slot must be 0..3".into());
+        }
+        let snap = self.get(&format!("prof.{slot}.data")).to_string();
+        if snap.is_empty() {
+            return Err("profile slot is empty".into());
+        }
+        for line in snap.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                if PROF_KEYS.contains(&k) {
+                    self.set(k, &unesc(v));
+                }
+            }
+        }
+        self.save()
+    }
+
+    pub fn delete_profile(&mut self, slot: usize) -> Result<(), String> {
+        if slot >= 4 {
+            return Err("slot must be 0..3".into());
+        }
+        self.map.remove(&format!("prof.{slot}.name"));
+        self.map.remove(&format!("prof.{slot}.data"));
+        self.save()
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r")
+}
+
+fn unesc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(x) => { out.push('\\'); out.push(x); }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
