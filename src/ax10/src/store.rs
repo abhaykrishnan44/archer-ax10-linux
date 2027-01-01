@@ -41,6 +41,7 @@ impl Store {
         d(&mut m, "led.lan", "auto");
         d(&mut m, "led.wan", "auto");
         d(&mut m, "led.wps", "off");
+        d(&mut m, "led.act_inv", "0");
         d(&mut m, "zram.size", "64");
         d(&mut m, "zram.algo", "lz4");
         d(&mut m, "ntp.on", "1");

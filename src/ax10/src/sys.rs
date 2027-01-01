@@ -309,13 +309,19 @@ fn write_led_raw(name: &str, on: bool) {
     }
 }
 
-fn pulse_led_off_then_on(name: &str, ms: u32) {
+fn pulse_led(name: &str, ms: u32, invert: bool) {
     let bp = format!("/sys/class/leds/{name}/brightness");
     let tp = format!("/sys/class/leds/{name}/timer");
     if std::path::Path::new(&bp).exists() && std::path::Path::new(&tp).exists() {
-        // Brief off pulse, then bcm63xx_led.c timer turns LED back ON after `ms`
-        let _ = fs::write(&bp, "0\n");
-        let _ = fs::write(&tp, format!("{ms} 1\n"));
+        if invert {
+            // OFF when idle: brief ON pulse, then bcm63xx_led.c timer turns LED back OFF after `ms`
+            let _ = fs::write(&bp, "8\n");
+            let _ = fs::write(&tp, format!("{ms} 0\n"));
+        } else {
+            // ON when idle: brief OFF pulse, then bcm63xx_led.c timer turns LED back ON after `ms`
+            let _ = fs::write(&bp, "0\n");
+            let _ = fs::write(&tp, format!("{ms} 1\n"));
+        }
     }
 }
 
@@ -392,6 +398,7 @@ impl LedCtrl {
         ];
         self.prev_bytes = b_cur;
 
+        let inv = st.get("led.act_inv") == "1";
         let pwr_on = match st.get("led.power") { "off" => false, _ => true };
         self.set(0, "power", pwr_on);
         let mut apply_one = |idx: usize, name: &str, key: &str, auto_val: bool, act_idx: usize| {
@@ -400,10 +407,10 @@ impl LedCtrl {
                 "off" => self.set(idx, name, false),
                 "activity" if auto_val => {
                     if active[act_idx] {
-                        pulse_led_off_then_on(name, 80);
-                        self.last[idx] = Some(true);
+                        pulse_led(name, 80, inv);
+                        self.last[idx] = Some(!inv);
                     } else {
-                        self.set(idx, name, true);
+                        self.set(idx, name, !inv);
                     }
                 }
                 _ => self.set(idx, name, auto_val),
@@ -424,10 +431,10 @@ impl LedCtrl {
             "activity" => {
                 if wan_link {
                     if active[3] {
-                        pulse_led_off_then_on("internet:blue", 80);
-                        self.last[4] = Some(true);
+                        pulse_led("internet:blue", 80, inv);
+                        self.last[4] = Some(!inv);
                     } else {
-                        self.set(4, "internet:blue", true);
+                        self.set(4, "internet:blue", !inv);
                     }
                     self.set(5, "internet:org", false);
                 } else {
