@@ -23,7 +23,7 @@ const INDEX_HTML: &[u8] = include_bytes!("../../www/index.html");
 const APP_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"));
 const APP_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.css.gz"));
 const ICON_SVG: &[u8] = include_bytes!("../../www/icon.svg");
-const VERSION: &str = "0.5-ax10";
+const VERSION: &str = "0.8-ax10";
 
 fn wg_running() -> bool {
     std::path::Path::new("/sys/class/net/wg0").exists() || pid_running("wireguard-go")
@@ -161,8 +161,8 @@ impl App {
         match cmd {
             "hello" => {
                 let b = format!(
-                    "{{\"setup\":{},\"auth\":{},\"name\":{},\"user\":{},\"version\":{}}}",
-                    if self.store.is_setup() { "false" } else { "true" },
+                    "{{\"setup\":{},\"in\":{},\"name\":{},\"user\":{},\"version\":{},\"max_slots\":4,\"feat\":{{\"sqm\":true,\"wg\":true,\"pppoe\":true,\"ssh\":true,\"ipv6\":true,\"roam\":true,\"extender\":true}}}}",
+                    if self.store.is_setup() { "true" } else { "false" },
                     if self.check_session(tok) { "true" } else { "false" },
                     q(self.store.get("sys.name")),
                     q(self.store.get("admin.user")),
