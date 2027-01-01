@@ -34,7 +34,20 @@ impl Store {
         d(&mut m, "sys.name", "ax10");
         d(&mut m, "sys.mode", "ap"); // ap | router | extender
         d(&mut m, "sys.tz", "UTC");
-        d(&mut m, "sys.led", "1");
+        d(&mut m, "led.on", "1");
+        d(&mut m, "led.power", "auto");
+        d(&mut m, "led.wlan2g", "auto");
+        d(&mut m, "led.wlan5g", "auto");
+        d(&mut m, "led.lan", "auto");
+        d(&mut m, "led.wan", "auto");
+        d(&mut m, "led.wps", "off");
+        d(&mut m, "zram.size", "64");
+        d(&mut m, "zram.algo", "lz4");
+        d(&mut m, "ntp.on", "1");
+        d(&mut m, "ntp.dhcp", "1");
+        d(&mut m, "dns.mode", "cloudflare");
+        d(&mut m, "dns.block", "0");
+        d(&mut m, "wifi.usteer", "1");
         d(&mut m, "admin.user", "admin");
         d(&mut m, "lan.ip", "192.168.0.1/24");
         d(&mut m, "lan.gw", "192.168.0.1");

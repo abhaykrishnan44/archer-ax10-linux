@@ -122,13 +122,17 @@ pub fn meminfo() -> (u64, u64) {
     (total.saturating_sub(a) / 1024, total / 1024)
 }
 
-pub fn zram_kb() -> (u64, u64) {
+pub fn zram_stats() -> (u64, u64, u64, u64, u64, String) {
     let disk_b: u64 = fs::read_to_string("/sys/block/zram0/disksize")
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0);
+    let algos = fs::read_to_string("/sys/block/zram0/comp_algorithm")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     if disk_b == 0 {
-        return (0, 0);
+        return (0, 0, 0, 0, 0, algos);
     }
     let used_kb: u64 = fs::read_to_string("/proc/swaps")
         .unwrap_or_default()
@@ -137,7 +141,54 @@ pub fn zram_kb() -> (u64, u64) {
         .and_then(|l| l.split_whitespace().nth(3))
         .and_then(|x| x.parse().ok())
         .unwrap_or(0);
-    (disk_b / 1024, used_kb)
+    let (orig_b, compr_b, mem_b) = if let Ok(mm) = fs::read_to_string("/sys/block/zram0/mm_stat") {
+        let n: Vec<u64> = mm.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        (
+            n.first().copied().unwrap_or(0),
+            n.get(1).copied().unwrap_or(0),
+            n.get(2).copied().unwrap_or(0),
+        )
+    } else {
+        let o = fs::read_to_string("/sys/block/zram0/orig_data_size").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        let c = fs::read_to_string("/sys/block/zram0/compr_data_size").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        let m = fs::read_to_string("/sys/block/zram0/mem_used_total").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        (o, c, m)
+    };
+    (disk_b / 1024, used_kb, orig_b, compr_b, mem_b, algos)
+}
+
+pub fn zram_kb() -> (u64, u64) {
+    let (d, u, _, _, _, _) = zram_stats();
+    (d, u)
+}
+
+pub fn apply_zram(st: &crate::store::Store) {
+    if !std::path::Path::new("/sys/block/zram0/disksize").exists() {
+        return;
+    }
+    let mb: u64 = st.get("zram.size").parse().unwrap_or(64).min(128);
+    let algo = match st.get("zram.algo") {
+        "lzo" | "lzo-rle" | "lz4" => st.get("zram.algo"),
+        _ => "lz4",
+    };
+    let cur_b: u64 = fs::read_to_string("/sys/block/zram0/disksize")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let want_b = mb * 1024 * 1024;
+    if cur_b == want_b && (want_b == 0 || fs::read_to_string("/proc/swaps").unwrap_or_default().contains("/dev/zram0")) {
+        return;
+    }
+    let _ = run("swapoff", &["/dev/zram0"]);
+    let _ = fs::write("/sys/block/zram0/reset", "1\n");
+    if want_b == 0 {
+        return;
+    }
+    let _ = fs::write("/sys/block/zram0/comp_algorithm", format!("{algo}\n"));
+    let _ = fs::write("/sys/block/zram0/disksize", format!("{want_b}\n"));
+    if run_ok("mkswap", &["/dev/zram0"]) {
+        let _ = run("swapon", &["-p", "100", "/dev/zram0"]);
+    }
 }
 
 pub fn net_bytes(iface: &str) -> (u64, u64) {
@@ -250,18 +301,68 @@ pub fn send_wol(mac: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn set_leds(on: bool) {
-    let mode = if on { "on" } else { "off" };
-    if std::path::Path::new("/usr/sbin/ledcli").exists() {
-        let _ = run("ledcli", &[if on { "NIGHT_OFF" } else { "NIGHT_ON" }]);
+fn write_led(name: &str, on: bool) {
+    let p = format!("/sys/class/leds/{name}/brightness");
+    if std::path::Path::new(&p).exists() {
+        // AX10 bcm63xx_led.c uses max_brightness=8 (0 = off, 8 = full on)
+        let _ = fs::write(&p, if on { "8\n" } else { "0\n" });
     }
-    if let Ok(rd) = fs::read_dir("/sys/class/leds") {
-        for e in rd.flatten() {
-            let p = e.path().join("brightness");
-            let _ = fs::write(p, if on { "1" } else { "0" });
+}
+
+fn iface_up(name: &str) -> bool {
+    fs::read_to_string(format!("/sys/class/net/{name}/flags"))
+        .ok()
+        .and_then(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+        .map(|f| (f & 1) != 0)
+        .unwrap_or(false)
+}
+
+fn carrier_up(name: &str) -> bool {
+    fs::read_to_string(format!("/sys/class/net/{name}/carrier"))
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
+}
+
+/// Apply Archer AX10 v2.0/v2.8 (TP6750_AX1500V1) front-panel LED state.
+/// Exact sysfs entries from boardparms_63178.c / bp_funcs.c:
+/// power (GPIO 9), wl2.4g (56), wl5g (47), lan (21), internet:blue (57), internet:org (49), wps (51).
+pub fn apply_leds(st: &crate::store::Store) {
+    let master = st.get("led.on") != "0" && st.get("sys.led") != "0";
+    if !master {
+        for n in ["power", "wl2.4g", "wl5g", "lan", "internet:blue", "internet:org", "wps"] {
+            write_led(n, false);
+        }
+        return;
+    }
+    let ap = st.get("sys.mode") == "ap";
+    let resolve = |key: &str, auto_val: bool| match st.get(key) {
+        "on" => true,
+        "off" => false,
+        _ => auto_val,
+    };
+    let wan_ok = ap || carrier_up("eth0");
+    let lan_any = ["eth1", "eth2", "eth3", "eth4"].iter().any(|i| carrier_up(i));
+    write_led("power", resolve("led.power", true));
+    write_led("wl2.4g", resolve("led.wlan2g", iface_up("wl1")));
+    write_led("wl5g", resolve("led.wlan5g", iface_up("wl0")));
+    write_led("lan", resolve("led.lan", lan_any));
+    match st.get("led.wan") {
+        "on" => { write_led("internet:blue", true); write_led("internet:org", false); }
+        "off" => { write_led("internet:blue", false); write_led("internet:org", false); }
+        _ => {
+            write_led("internet:blue", wan_ok);
+            write_led("internet:org", !wan_ok);
         }
     }
-    let _ = mode;
+    // WPS stays off unless explicitly forced ON
+    write_led("wps", st.get("led.wps") == "on");
+}
+
+#[allow(dead_code)]
+pub fn set_leds(on: bool) {
+    for n in ["power", "wl2.4g", "wl5g", "lan", "internet:blue", "internet:org", "wps"] {
+        write_led(n, on && n != "internet:org" && n != "wps");
+    }
 }
 
 /// Validate a Broadcom bcmTag v7 firmware image for Archer AX10 v2 (TP6750_AX1500V1).

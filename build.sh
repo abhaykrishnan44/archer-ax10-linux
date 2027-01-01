@@ -87,7 +87,7 @@ MOD
     fi
 
     # 3. Remove TP-Link/bloat/conflicting init scripts (keep boot, ubus, ledctrl, bcmenet, wireless, watchdog, sysntpd, bcm_cpu_affinity)
-    for pat in cloud_brd cloud_client cloud_https cwmp smart_home parental_control tsched logmail-auto tmpServer tdpServer sync-server nrd hyfi-bridging apsd wportal agile_config auto-reboot pptpd miniupnpd openvpn wireless_schedule domain_login uhttpd dropbear zzzmonit zzzzzwifi_check zzzzzzaconn-indicator zzzapmode zznetworkx iptv nat basic_security access_control administration qos firewall network S19switch zphyport; do
+    for pat in cloud_brd cloud_client cloud_https cwmp smart_home parental_control tsched logmail-auto tmpServer tdpServer sync-server nrd hyfi-bridging apsd wportal agile_config auto-reboot pptpd miniupnpd openvpn wireless_schedule domain_login uhttpd dropbear zzzmonit zzzzzwifi_check zzzzzzaconn-indicator zzzapmode zznetworkx iptv nat basic_security access_control administration qos firewall network S19switch zphyport ledctrl sys-led-start sys-led-end ledgeneral ledpm S96led switch_led; do
       rm -f "$R/etc/rc.d/"*"$pat"* 2>/dev/null || true
     done
 
@@ -105,6 +105,7 @@ MOD
     install -m 0755 /pkg/extras/usr/bin/htop "$R/usr/bin/htop"
     install -m 0755 /pkg/extras/usr/bin/wg "$R/usr/bin/wg"
     install -m 0755 /pkg/tcpdump-nocrypto "$R/usr/bin/tcpdump"
+    [ -f /pkg/iperf3 ] && install -m 0755 /pkg/iperf3 "$R/usr/bin/iperf3"
 
     # 6. Writable /etc/dropbear symlink -> /tmp/dropbear
     rm -rf "$R/etc/dropbear"

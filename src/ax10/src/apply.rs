@@ -14,7 +14,8 @@ pub fn apply_all(st: &Store) {
     apply_wireless(st);
     apply_wireguard(st);
     apply_cron(st);
-    crate::sys::set_leds(st.get("sys.led") != "0");
+    crate::sys::apply_zram(st);
+    crate::sys::apply_leds(st);
 }
 
 pub fn apply_hostname_tz(st: &Store) {

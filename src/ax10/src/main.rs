@@ -8,7 +8,7 @@ mod usteer;
 use crypto::{ct_eq, hash_password, hex, rand_bytes};
 use json::flat;
 use store::Store;
-use sys::{conntrack_count, loadavg, meminfo_kb, net_bytes, pid_running, ports_info, procs_list, run, send_wol, uptime_secs, verify_bcmtag_image, zram_kb, Stats};
+use sys::{conntrack_count, loadavg, meminfo_kb, net_bytes, pid_running, ports_info, procs_list, run, send_wol, uptime_secs, verify_bcmtag_image, zram_kb, zram_stats, Stats};
 use usteer::Usteer;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -23,7 +23,7 @@ const INDEX_HTML: &[u8] = include_bytes!("../../www/index.html");
 const APP_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"));
 const APP_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.css.gz"));
 const ICON_SVG: &[u8] = include_bytes!("../../www/icon.svg");
-const VERSION: &str = "0.9-ax10";
+const VERSION: &str = "0.10-ax10";
 
 fn wg_running() -> bool {
     std::path::Path::new("/sys/class/net/wg0").exists() || pid_running("wireguard-go")
@@ -229,7 +229,14 @@ impl App {
         match cmd {
             "hello" => {
                 let b = format!(
-                    "{{\"setup\":{},\"in\":{},\"name\":{},\"user\":{},\"version\":{},\"max_slots\":4,\"feat\":{{\"sqm\":true,\"wg\":true,\"pppoe\":true,\"ssh\":true,\"ipv6\":true,\"roam\":true,\"extender\":true}}}}",
+                    concat!(
+                        "{{\"setup\":{},\"in\":{},\"name\":{},\"user\":{},\"version\":{},",
+                        "\"max_slots\":4,\"fw_max\":15466496,",
+                        "\"feat\":{{\"sqm\":true,\"wg\":true,\"pppoe\":true,\"ssh\":true,\"ipv6\":true,\"roam\":true,\"extender\":true}},",
+                        "\"led_title\":\"Verified Archer AX10 v2.0/v2.8 LED Mapping\",",
+                        "\"led_map\":[[\"power\",\"Power (GPIO 9)\"],[\"wl2.4g\",\"2.4 GHz Wi-Fi (GPIO 56)\"],[\"wl5g\",\"5 GHz Wi-Fi (GPIO 47)\"],[\"lan\",\"LAN / Ethernet (GPIO 21)\"],[\"internet:blue\",\"Internet blue (GPIO 57)\"],[\"internet:org\",\"Internet orange (GPIO 49)\"],[\"wps\",\"WPS (GPIO 51)\"]],",
+                        "\"zram_cfg\":{{\"max\":128,\"algos\":[[\"lz4\",\"lz4 (recommended)\"],[\"lzo\",\"lzo\"]],\"note\":\"Default AX10 build enables 64 MB lz4 zram swap at boot. Changes apply immediately and persist across reboots.\"}}}}"
+                    ),
                     if self.store.is_setup() { "true" } else { "false" },
                     if self.check_session(tok) { "true" } else { "false" },
                     q(self.store.get("sys.name")),
@@ -605,10 +612,12 @@ impl App {
                 (200, "!".into(), "{\"ok\":true}".into())
             }
             "zram" => {
-                let (disk_kb, used_kb) = zram_kb();
-                let algo = fs::read_to_string("/sys/block/zram0/comp_algorithm").unwrap_or_default();
-                let note = if disk_kb > 0 { format!("zram0 active ({} MB, {})", disk_kb / 1024, algo.trim()) } else { "zram0 inactive".into() };
-                (200, "-".into(), format!("{{\"enabled\":{},\"disk_kb\":{disk_kb},\"used_kb\":{used_kb},\"note\":{}}}", if disk_kb > 0 { "true" } else { "false" }, q(&note)))
+                let (disk_kb, used_kb, orig_b, compr_b, mem_b, algos) = zram_stats();
+                (200, "-".into(), format!(
+                    "{{\"active\":{},\"disk_kb\":{disk_kb},\"used_kb\":{used_kb},\"orig_b\":{orig_b},\"compr_b\":{compr_b},\"mem_b\":{mem_b},\"algos\":{}}}",
+                    if disk_kb > 0 { "true" } else { "false" },
+                    q(&algos),
+                ))
             }
             "radio" => { apply::apply_wireless(&self.store); (200, "-".into(), "{\"ok\":true}".into()) }
             _ => (404, "-".into(), "{\"error\":\"not found\"}".into()),
@@ -759,6 +768,8 @@ fn main() {
         apply::apply_hostname_tz(&app.store);
         apply::apply_network(&app.store);
         apply::apply_firewall(&app.store);
+        sys::apply_zram(&app.store);
+        sys::apply_leds(&app.store);
         let _ = fs::write("/dev/console", format!("ax10 {VERSION}: first-boot UI ready at http://{}/\n", app.store.get("lan.ip")));
     }
 
@@ -770,6 +781,7 @@ fn main() {
         let mode = a.store.get("sys.mode").to_string();
         let iface = if mode == "router" { "eth0" } else { "br-lan" };
         a.stats.sample(iface);
+        sys::apply_leds(&a.store);
         let uen = a.store.get("usteer.on") == "1";
         let host = a.store.get("sys.name").to_string();
         let md = a.store.get("wifi.md").to_string();
