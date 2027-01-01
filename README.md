@@ -10,16 +10,19 @@ Lightweight custom Linux firmware overlay and OpenWrt LuCI-style web UI for the 
   - **Dumb AP** (default — all 5 Gigabit ports bridged on `br-lan`)
   - **Router** (WAN DHCP / Static / **PPPoE**, NAT + **`iptables`/`ip6tables`**, **IPv6**, DHCP static leases)
   - **Wireless Extender** (`wpa_supplicant` STA repeater + AP bridge)
-- **Wi-Fi 6 (`wl.ko` `17.10.121.37`):** keeps full Broadcom Wi-Fi 6 + `archer` hardware offload, country code, TX power (`wl txpwr1`), 802.11v WNM, and native **`usteer`** UDP peer sync (compatible with `archer-c64-linux` / OpenWrt peers).
+- **Wi-Fi 6 (`wl.ko` `17.10.86.5` on custom `4.1.52`):** keeps full Broadcom Wi-Fi 6 + `archer` hardware offload, country code, TX power (`wl txpwr1`), 802.11v WNM, and native **`usteer`** UDP peer sync (compatible with `archer-c64-linux` / OpenWrt peers).
+- **Custom Linux `4.1.52` Kernel Support:** in-kernel **`wireguard.ko`**, **`zram` + `lz4` (`64 MB` swap)**, **`sch_cake` / `sch_fq_codel` / `sch_htb`**, **`ipset` + `xt_set` / `xt_hashlimit` / `xt_connlimit` / `xt_TPROXY` / `xt_addrtype` / `xt_bpf`**, `PPTP`/`L2TP`/unused ALGs disabled, and security backports (`CVE-2019-11477/11478/11479`, `CVE-2018-5390`, `CVE-2021-22555`).
 - **Services & Tools:**
-  - **WireGuard VPN** (`wireguard-go` + `wg` over built-in kernel `tun` v1.6)
+  - **WireGuard VPN** (in-kernel `wireguard.ko` `1.0.20220627` + `wg`; falls back to `wireguard-go` if absent)
   - **DNS & Adblock** (`dnsmasq-2.83`, AdGuard/ABP/hosts/domain blocklists, custom blacklist/whitelist, blocked query log)
-  - **Dynamic DNS**, **Wake on LAN**, **Cron**, **LEDs**, **Processes**, **SSH key management** (`dropbear`), **Authenticated Web Firmware Upgrade** (`bcmTag` v7 CRC32 + board check)
-  - **`tcpdump`** (no-crypto, `334 KB` XZ) and **`htop`** (`196 KB` raw)
+  - **Dynamic DNS**, **Wake on LAN**, **Cron**, **AX10 7-LED Controller**, **Processes**, **SSH key management** (`dropbear`), **Authenticated Web Firmware Upgrade** (`bcmTag` v7 CRC32 + board check)
+  - **`iperf3` `3.17.1`** (no OpenSSL, `94 KB` raw), **`tcpdump`** (no-crypto, `334 KB` XZ), and **`htop`** (`196 KB` raw)
 - **Persistence:** stores config in the unused `128 KB` **`icons`** partition (`0xf70000`) via `nvrammanager`, leaving stock `user-config` untouched.
 
+See [`AGENTS.md`](AGENTS.md) and [`HANDOFF.md`](HANDOFF.md) for contributor guidelines, kernel ABI rules, current state, and next steps.
+
 ## Why WireGuard Instead of Tailscale?
-Even with 29 `ts_omit_*` build tags (`CGO_ENABLED=0`, `-ldflags="-s -w"`), `tailscaled` `1.80.3` (ARMv7) is **`5.85 MB` XZ**, which exceeds the `~4.97 MB` flash headroom left alongside `wl.ko` (`5.5 MB`) + kernel (`1.82 MB`). `wireguard-go` is **`966 KB` XZ**, leaving **`1.83 MB`** spare flash headroom (`12.92 MB` / `14.75 MB` max).
+Even with 29 `ts_omit_*` build tags (`CGO_ENABLED=0`, `-ldflags="-s -w"`), `tailscaled` `1.80.3` (ARMv7) is **`5.85 MB` XZ**, which exceeds the `~4.97 MB` flash headroom left alongside `wl.ko` + kernel. In-kernel `wireguard.ko` is **`~50 KB` XZ** (`133 KB` raw), leaving **`2.44 MB`** spare flash headroom (`12.31 MB` / `14.75 MB` max).
 
 ## Flash Layout (`16 MB` W25Q128 SPI-NOR)
 See [`docs/HARDWARE.md`](docs/HARDWARE.md) for UART pinout (`J4`), bare-metal read-only backup tool (`tools/dumper/`), full partition table, and `CFE>` recovery notes.
