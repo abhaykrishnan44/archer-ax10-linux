@@ -315,23 +315,37 @@ pub fn apply_wireless(st: &Store) {
 }
 
 pub fn apply_wireguard(st: &Store) {
+    let _ = run("/usr/sbin/ip", &["link", "del", "dev", "wg0"]);
     let _ = run("killall", &["wireguard-go"]);
-    if st.get("wg.on") != "1" {
+    if st.get("wg.on") != "1" || st.get("wg.priv").is_empty() {
         return;
     }
-    // Ensure /dev/net/tun exists (kernel has CONFIG_TUN=y built-in)
-    let _ = fs::create_dir_all("/dev/net");
-    if !std::path::Path::new("/dev/net/tun").exists() {
-        let _ = run("mknod", &["/dev/net/tun", "c", "10", "200"]);
+    // Prefer in-kernel wireguard.ko (fast, zero userspace RAM); fall back to wireguard-go if present
+    if !std::path::Path::new("/sys/module/wireguard").exists() {
+        for m in &[
+            "/lib/modules/4.1.52/kernel/udp_tunnel.ko",
+            "/lib/modules/4.1.52/kernel/ip6_udp_tunnel.ko",
+            "/lib/modules/4.1.52/kernel/wireguard.ko",
+        ] {
+            if std::path::Path::new(m).exists() {
+                let _ = run("insmod", &[m]);
+            }
+        }
     }
-    if st.get("wg.priv").is_empty() {
-        return;
+    let _ = run("/usr/sbin/ip", &["link", "add", "dev", "wg0", "type", "wireguard"]);
+    if !std::path::Path::new("/sys/class/net/wg0").exists()
+        && std::path::Path::new("/usr/bin/wireguard-go").exists()
+    {
+        let _ = fs::create_dir_all("/dev/net");
+        if !std::path::Path::new("/dev/net/tun").exists() {
+            let _ = run("mknod", &["/dev/net/tun", "c", "10", "200"]);
+        }
+        let _ = Command::new("/usr/bin/wireguard-go")
+            .env("WG_QUICK_USERSPACE_IMPLEMENTATION", "wireguard-go")
+            .args(["wg0"])
+            .spawn();
+        std::thread::sleep(std::time::Duration::from_millis(400));
     }
-    let _ = Command::new("/usr/bin/wireguard-go")
-        .env("WG_QUICK_USERSPACE_IMPLEMENTATION", "wireguard-go")
-        .args(["wg0"])
-        .spawn();
-    std::thread::sleep(std::time::Duration::from_millis(400));
     let addr = st.get("wg.addr");
     if !addr.is_empty() {
         let (ip, pfx) = split_cidr(addr);

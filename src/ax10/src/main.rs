@@ -23,7 +23,11 @@ const INDEX_HTML: &[u8] = include_bytes!("../../www/index.html");
 const APP_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"));
 const APP_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.css.gz"));
 const ICON_SVG: &[u8] = include_bytes!("../../www/icon.svg");
-const VERSION: &str = "0.4-ax10";
+const VERSION: &str = "0.5-ax10";
+
+fn wg_running() -> bool {
+    std::path::Path::new("/sys/class/net/wg0").exists() || pid_running("wireguard-go")
+}
 
 struct App {
     store: Store,
@@ -130,7 +134,7 @@ impl App {
             if self.store.get("dns.adblock") == "1" { "true" } else { "false" },
             self.adblock_count,
             if pid_running("dropbear") { "true" } else { "false" },
-            if pid_running("wireguard-go") { "true" } else { "false" },
+            if wg_running() { "true" } else { "false" },
             if self.store.get("usteer.on") == "1" { "true" } else { "false" },
             peers_j,
         )
@@ -359,7 +363,7 @@ impl App {
                 let list = [
                     ("dnsmasq", self.store.get("dns.ap") == "1" || self.store.get("sys.mode") == "router", pid_running("dnsmasq")),
                     ("dropbear", self.store.get("ssh.on") == "1", pid_running("dropbear")),
-                    ("wireguard", self.store.get("wg.on") == "1", pid_running("wireguard-go")),
+                    ("wireguard", self.store.get("wg.on") == "1", wg_running()),
                     ("usteer", self.store.get("usteer.on") == "1", self.store.get("usteer.on") == "1"),
                     ("adblock", self.store.get("dns.adblock") == "1", self.store.get("dns.adblock") == "1"),
                     ("ddns", self.store.get("ddns.on") == "1", self.store.get("ddns.on") == "1"),

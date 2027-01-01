@@ -5,10 +5,11 @@ REPO="$(cd "$(dirname "$0")" && pwd)"
 AX_DIR="$(dirname "$REPO")"
 STOCK="$REPO/stock"
 PKG="$AX_DIR/pkg_cache"
-WORK="$AX_DIR/build_ax10_04"
-OUT="$AX_DIR/tftp/ax10-0.4.bin"
+WORK="$AX_DIR/build_ax10_07"
+OUT="$AX_DIR/tftp/ax10-0.7.bin"
+K41="$AX_DIR/build_k41"
 
-echo "=== Building ax10-0.4.bin ==="
+echo "=== Building ax10-0.7.bin ==="
 rm -rf "$WORK"
 mkdir -p "$WORK"
 
@@ -49,16 +50,52 @@ docker run --rm \
       "$R/lib/modules/iplatform/domain_"*.ko \
       2>/dev/null || true
 
-    # 2. Remove TP-Link/bloat/conflicting init scripts (keep boot, ubus, ledctrl, bcmenet, wireless, watchdog, sysntpd, bcm_cpu_affinity)
+    # 2. Remove unused legacy kernel modules (PPTP, L2TP, unused ALGs) & TP-Link 1.3.12-only iplatform modules
+    for pat in pptp l2tp pppol2tp amanda h323 irc rtsp sip tftp; do
+      find "$R/lib/modules" -name "*${pat}*.ko" -delete 2>/dev/null || true
+    done
+    rm -f "$R/etc/modules.d/41-pptp" "$R/etc/modules.d/46-ipt-nathelper-rtsp" "$R/etc/modules.d/45-ipt-nathelper-extra" \
+          "$R/etc/modules.d/25-stats" "$R/etc/modules.d/46-ipt-CHECKPORTS" "$R/etc/modules.d/46-ipt-LOOPBACKDNAT" \
+          "$R/etc/modules.d/46-ipt-V6PORTS" "$R/etc/modules.d/46-ipt-blogskip" "$R/etc/modules.d/46-ipt-pctl" \
+          "$R/etc/modules.d/46-ipt-trigger" "$R/etc/modules.d/80-br-filter" "$R/etc/modules.d/90-domain-libs" \
+          "$R/etc/modules.d/99-dhcp-hook" "$R/etc/modules.d/45-ipt-compat-xtables" "$R/etc/modules.d/05-liblog" 2>/dev/null || true
+
+    # Fix xt_REDIRECT load order (nf_nat_redirect MUST load before xt_REDIRECT)
+    cat > "$R/etc/modules.d/43-ipt-nat-extra" <<\MOD
+xt_nat
+xt_NETMAP
+nf_nat_redirect
+xt_REDIRECT
+MOD
+
+    # Install custom 4.1.52 modules when staged under /pkg/k41_mods (zero stock 1.3.12 struct mismatches)
+    if [ -d /pkg/k41_mods ]; then
+      rm -f "$R/lib/modules/4.1.52/extra/"*.ko "$R/lib/modules/iplatform/"*.ko 2>/dev/null || true
+      cp -f /pkg/k41_mods/extra/*.ko "$R/lib/modules/4.1.52/extra/"
+      cp -f /pkg/k41_mods/iplatform/*.ko "$R/lib/modules/iplatform/"
+      for f in $(find "$R/lib/modules/4.1.52/kernel" -name "*.ko"); do
+        b=$(basename "$f")
+        [ -f "/pkg/k41_mods/iplatform/$b" ] && cp -f "/pkg/k41_mods/iplatform/$b" "$f"
+      done
+      mkdir -p "$R/lib/modules/4.1.52/kernel/net/ipv4" "$R/lib/modules/4.1.52/kernel/net/ipv6" "$R/lib/modules/4.1.52/kernel/net/wireless"
+      cp -f /pkg/k41_mods/kernel/*.ko "$R/lib/modules/4.1.52/kernel/"
+      cp -f /pkg/k41_mods/kernel/cfg80211.ko "$R/lib/modules/4.1.52/kernel/net/wireless/cfg80211.ko"
+      cp -f /pkg/k41_mods/kernel/udp_tunnel.ko "$R/lib/modules/4.1.52/kernel/net/ipv4/udp_tunnel.ko"
+      cp -f /pkg/k41_mods/kernel/tunnel4.ko "$R/lib/modules/4.1.52/kernel/net/ipv4/tunnel4.ko"
+      cp -f /pkg/k41_mods/kernel/ipip.ko "$R/lib/modules/4.1.52/kernel/net/ipv4/ipip.ko"
+      cp -f /pkg/k41_mods/kernel/ip6_udp_tunnel.ko "$R/lib/modules/4.1.52/kernel/net/ipv6/ip6_udp_tunnel.ko"
+    fi
+
+    # 3. Remove TP-Link/bloat/conflicting init scripts (keep boot, ubus, ledctrl, bcmenet, wireless, watchdog, sysntpd, bcm_cpu_affinity)
     for pat in cloud_brd cloud_client cloud_https cwmp smart_home parental_control tsched logmail-auto tmpServer tdpServer sync-server nrd hyfi-bridging apsd wportal agile_config auto-reboot pptpd miniupnpd openvpn wireless_schedule domain_login uhttpd dropbear zzzmonit zzzzzwifi_check zzzzzzaconn-indicator zzzapmode zznetworkx iptv nat basic_security access_control administration qos firewall network S19switch zphyport; do
       rm -f "$R/etc/rc.d/"*"$pat"* 2>/dev/null || true
     done
 
-    # 3. Install ax10 binary (static ARMv7 musl)
+    # 4. Install ax10 binary (static ARMv7 musl)
     install -m 0755 /pkg/ax10 "$R/usr/sbin/ax10"
 
-    # 4. Install wireguard-go (static ARMv7)
-    install -m 0755 /pkg/wireguard-go "$R/usr/bin/wireguard-go"
+    # 5. Install wireguard-go only when kernel wireguard.ko is absent
+    [ -f /pkg/k41_mods/kernel/wireguard.ko ] || install -m 0755 /pkg/wireguard-go "$R/usr/bin/wireguard-go"
 
     # 5. Install musl runtime + htop + wg + tcpdump (no-crypto)
     install -m 0755 /pkg/extras/lib/ld-musl-armhf.so.1 "$R/lib/ld-musl-armhf.so.1"
@@ -84,7 +121,20 @@ START=99
 start() {
     mkdir -p /tmp/dropbear /tmp/ppp /tmp/crontabs /dev/net
     [ -c /dev/net/tun ] || mknod /dev/net/tun c 10 200
-    echo "=== Starting ax10 0.4-ax10 daemon on :80 ===" > /dev/console
+    echo "=== Starting ax10 0.5-ax10 daemon on :80 ===" > /dev/console
+    K=/lib/modules/4.1.52/kernel
+    for m in lz4_compress lz4_decompress lz4 zsmalloc zram \
+             udp_tunnel ip6_udp_tunnel wireguard \
+             sch_fq_codel sch_htb sch_cake \
+             ip_set ip_set_bitmap_ip ip_set_bitmap_port ip_set_hash_ip ip_set_hash_net \
+             xt_set xt_hashlimit xt_connlimit xt_TPROXY xt_addrtype xt_bpf; do
+        [ -f "$K/$m.ko" ] && insmod "$K/$m.ko" 2>/dev/null || true
+    done
+    if [ -e /sys/block/zram0/comp_algorithm ]; then
+        echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+        echo 67108864 > /sys/block/zram0/disksize 2>/dev/null || true
+        mkswap /dev/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/zram0 2>/dev/null || true
+    fi
     ethswctl -c powerset-enable -v 1 >/dev/null 2>&1 || true
     ethswctl -c hw-switching -o disable >/dev/null 2>&1 || true
     killall uhttpd 2>/dev/null || true
@@ -118,10 +168,13 @@ INIT
     stat -c "SquashFS bytes: %s" /work/rootfs.sqfs
   '
 
+KERNEL_BIN="$STOCK/kernel.bin"
+[ -f "$K41/kernel.bin" ] && KERNEL_BIN="$K41/kernel.bin"
+
 python3 "$REPO/tools/bcmtag.py" pack \
   --template "$STOCK/tag.bin" \
   --rootfs "$WORK/rootfs.sqfs" \
-  --kernel "$STOCK/kernel.bin" \
+  --kernel "$KERNEL_BIN" \
   --dtb "$STOCK/dtb.bin" \
   --out "$OUT"
 
