@@ -8,7 +8,7 @@ mod usteer;
 use crypto::{ct_eq, hash_password, hex, rand_bytes};
 use json::flat;
 use store::Store;
-use sys::{conntrack_count, loadavg, meminfo, pid_running, ports_info, procs_list, run, send_wol, uptime_secs, verify_bcmtag_image, Stats};
+use sys::{conntrack_count, loadavg, meminfo_kb, net_bytes, pid_running, ports_info, procs_list, run, send_wol, uptime_secs, verify_bcmtag_image, zram_kb, Stats};
 use usteer::Usteer;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -23,7 +23,7 @@ const INDEX_HTML: &[u8] = include_bytes!("../../www/index.html");
 const APP_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"));
 const APP_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.css.gz"));
 const ICON_SVG: &[u8] = include_bytes!("../../www/icon.svg");
-const VERSION: &str = "0.8-ax10";
+const VERSION: &str = "0.9-ax10";
 
 fn wg_running() -> bool {
     std::path::Path::new("/sys/class/net/wg0").exists() || pid_running("wireguard-go")
@@ -78,65 +78,133 @@ impl App {
     }
 
     fn status_json(&self) -> String {
-        let (mem_used, mem_total) = meminfo();
-        let ports = ports_info();
+        let (mem_kb, free_kb) = meminfo_kb();
+        let (zdisk_kb, zused_kb) = zram_kb();
+        let ap_mode = self.store.get("sys.mode") == "ap";
+        let wan_if = if ap_mode { "br-lan" } else { "eth0" };
+        let (rx_tot, tx_tot) = net_bytes(wan_if);
+        let all_ports = ports_info();
+        let (wan_cable, wan_speed, wan_full) = all_ports
+            .first()
+            .map(|p| (p.1, p.2.max(0), p.3))
+            .unwrap_or((false, 0, false));
         let mut pj = String::from("[");
-        for (i, (label, up, spd)) in ports.iter().enumerate() {
+        for (i, (label, up, spd, full)) in all_ports.iter().skip(1).enumerate() {
             if i > 0 { pj.push(','); }
             pj.push_str(&format!(
-                "{{\"name\":{},\"up\":{},\"speed\":{}}}",
+                "{{\"name\":{},\"up\":{},\"speed\":{},\"full\":{}}}",
                 q(label),
                 if *up { "true" } else { "false" },
-                spd
+                spd.max(&0),
+                if *full { "true" } else { "false" },
             ));
         }
         pj.push(']');
 
+        let lan_ip = self.store.get("lan.ip").split('/').next().unwrap_or("");
+        let wan_ip = if ap_mode { lan_ip } else { "" };
+        let wan_gw = self.store.get(if ap_mode { "lan.gw" } else { "wan.gw" });
+        let wan_proto = self.store.get(if ap_mode { "ap.proto" } else { "wan.proto" });
+        let dns_list: Vec<String> = self
+            .store
+            .get("lan.dns")
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(q)
+            .collect();
+        let wan_j = format!(
+            "{{\"cable\":{},\"proto\":{},\"ip\":{},\"gw\":{},\"clash\":false,\"up\":{},\"rx\":{},\"tx\":{},\"ip6\":\"\",\"net6\":\"\",\"dns\":[{}],\"speed\":{},\"full\":{}}}",
+            if ap_mode || wan_cable { "true" } else { "false" },
+            q(wan_proto),
+            q(wan_ip),
+            q(wan_gw),
+            uptime_secs() as u64,
+            rx_tot,
+            tx_tot,
+            dns_list.join(","),
+            wan_speed,
+            if wan_full { "true" } else { "false" },
+        );
+
         let cpu_h: Vec<String> = self.stats.cpu_hist.iter().map(|x| x.to_string()).collect();
-        let rx_h: Vec<String> = self.stats.rx_hist.iter().map(|x| x.to_string()).collect();
-        let tx_h: Vec<String> = self.stats.tx_hist.iter().map(|x| x.to_string()).collect();
+        let rate_h: Vec<String> = self
+            .stats
+            .rx_hist
+            .iter()
+            .zip(self.stats.tx_hist.iter())
+            .map(|(r, t)| format!("[{r},{t}]"))
+            .collect();
         let mut peers_j = String::from("[");
         for (i, p) in self.usteer.peers.values().enumerate() {
             if i > 0 { peers_j.push(','); }
             peers_j.push_str(&format!(
-                "{{\"host\":{},\"addr\":{},\"age\":{}}}",
+                "{{\"name\":{},\"bssid\":{},\"chan\":0,\"assoc\":0,\"age\":{}}}",
                 q(&p.host), q(&p.addr), p.seen.elapsed().as_secs()
             ));
         }
         peers_j.push(']');
 
+        let wl1_on = std::path::Path::new("/sys/class/net/wl1").exists();
+        let wl0_on = std::path::Path::new("/sys/class/net/wl0").exists();
+        let radios_j = format!(
+            "[{{\"dev\":\"wl1\",\"five\":false,\"on\":{},\"why\":\"\"}},{{\"dev\":\"wl0\",\"five\":true,\"on\":{},\"why\":\"\"}}]",
+            if wl1_on { "true" } else { "false" },
+            if wl0_on { "true" } else { "false" },
+        );
+        let zram_j = if zdisk_kb > 0 {
+            format!("{{\"disk_kb\":{zdisk_kb},\"used_kb\":{zused_kb}}}")
+        } else {
+            "null".into()
+        };
+        let wg_j = if wg_running() { "[]" } else { "null" };
+        let cron_n = self.store.get("cron.jobs").lines().filter(|l| !l.trim().is_empty()).count();
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let synced = epoch > 1_700_000_000;
+        let dns_tls = matches!(self.store.get("dns.mode"), "quad9" | "cloudflare" | "google" | "custom");
+        let dns_j = format!(
+            "{{\"tls\":{},\"total\":0,\"blocked\":0,\"names\":{}}}",
+            if dns_tls { "true" } else { "false" },
+            self.adblock_count,
+        );
+        let ddns_ok = self.last_ddns.is_some();
+
         format!(
             concat!(
-                "{{\"version\":{},\"mode\":{},\"saved\":{},\"uptime\":{},\"load\":{},",
-                "\"cpu\":{},\"mem_used\":{},\"mem_total\":{},\"ct\":{},",
-                "\"rx_bps\":{},\"tx_bps\":{},\"ports\":{},",
-                "\"cpu_hist\":[{}],\"rx_hist\":[{}],\"tx_hist\":[{}],",
-                "\"dns\":{},\"adblock\":{},\"adblock_count\":{},",
-                "\"ssh\":{},\"wg\":{},\"usteer\":{},\"usteer_peers\":{},",
-                "\"firewall\":true,\"wifi\":\"\"}}"
+                "{{\"version\":{},\"mode\":{},\"offload\":false,\"dns_ok\":{},",
+                "\"uptime\":{},\"time\":{},\"synced\":{},\"crashed\":false,\"proven\":true,",
+                "\"online\":{},\"saved\":{},\"firewall\":true,\"load\":{},\"wifi\":\"\",",
+                "\"wan\":{},\"ports\":{},\"cpu\":{},\"cpu_hist\":[{}],\"rate_hist\":[{}],",
+                "\"mem\":{},\"free\":{},\"zram\":{},\"conns\":{},",
+                "\"dns\":{},\"ddns\":{{\"ok\":{}}},\"cron_n\":{},",
+                "\"usteer\":{},\"radios\":{},\"wg\":{},\"vpn\":[],\"mgmt\":[]}}"
             ),
             q(VERSION),
             q(self.store.get("sys.mode")),
-            if self.store.saved { "true" } else { "false" },
+            if self.adblock_count > 0 { "true" } else { "false" },
             uptime_secs() as u64,
+            epoch,
+            if synced { "true" } else { "false" },
+            if ap_mode || wan_cable { "true" } else { "false" },
+            if self.store.saved { "true" } else { "false" },
             q(&loadavg()),
-            self.stats.cpu_pct,
-            mem_used,
-            mem_total,
-            conntrack_count(),
-            self.stats.rx_bps,
-            self.stats.tx_bps,
+            wan_j,
             pj,
+            self.stats.cpu_pct,
             cpu_h.join(","),
-            rx_h.join(","),
-            tx_h.join(","),
-            if pid_running("dnsmasq") { "true" } else { "false" },
-            if self.store.get("dns.adblock") == "1" { "true" } else { "false" },
-            self.adblock_count,
-            if pid_running("dropbear") { "true" } else { "false" },
-            if wg_running() { "true" } else { "false" },
-            if self.store.get("usteer.on") == "1" { "true" } else { "false" },
+            rate_h.join(","),
+            mem_kb,
+            free_kb,
+            zram_j,
+            conntrack_count(),
+            dns_j,
+            if ddns_ok { "true" } else { "false" },
+            cron_n,
             peers_j,
+            radios_j,
+            wg_j,
         )
     }
 
@@ -324,7 +392,10 @@ impl App {
                     if p.len() >= 4 {
                         if i > 0 { out.push(','); }
                         i += 1;
-                        out.push_str(&format!("{{\"mac\":{},\"ip\":{},\"name\":{}}}", q(p[1]), q(p[2]), q(p[3])));
+                        out.push_str(&format!(
+                            "{{\"mac\":{},\"ip\":{},\"ip6\":\"\",\"name\":{},\"on\":true,\"guest\":false,\"signal\":\"\"}}",
+                            q(p[1]), q(p[2]), q(p[3])
+                        ));
                     }
                 }
                 out.push(']');
@@ -533,7 +604,12 @@ impl App {
                 });
                 (200, "!".into(), "{\"ok\":true}".into())
             }
-            "zram" => (200, "-".into(), "{\"enabled\":false,\"note\":\"256 MB RAM — zram disabled on 4.1.52\"}".into()),
+            "zram" => {
+                let (disk_kb, used_kb) = zram_kb();
+                let algo = fs::read_to_string("/sys/block/zram0/comp_algorithm").unwrap_or_default();
+                let note = if disk_kb > 0 { format!("zram0 active ({} MB, {})", disk_kb / 1024, algo.trim()) } else { "zram0 inactive".into() };
+                (200, "-".into(), format!("{{\"enabled\":{},\"disk_kb\":{disk_kb},\"used_kb\":{used_kb},\"note\":{}}}", if disk_kb > 0 { "true" } else { "false" }, q(&note)))
+            }
             "radio" => { apply::apply_wireless(&self.store); (200, "-".into(), "{\"ok\":true}".into()) }
             _ => (404, "-".into(), "{\"error\":\"not found\"}".into()),
         }

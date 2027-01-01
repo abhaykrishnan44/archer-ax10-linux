@@ -92,8 +92,8 @@ pub fn loadavg() -> String {
         .unwrap_or_else(|| "0.00".into())
 }
 
-pub fn meminfo() -> (u64, u64) {
-    let Ok(s) = fs::read_to_string("/proc/meminfo") else { return (0, 262144); };
+pub fn meminfo_kb() -> (u64, u64) {
+    let Ok(s) = fs::read_to_string("/proc/meminfo") else { return (262144, 131072); };
     let mut total = 0u64;
     let mut avail = 0u64;
     let mut free = 0u64;
@@ -113,7 +113,31 @@ pub fn meminfo() -> (u64, u64) {
         }
     }
     let a = if avail > 0 { avail } else { free + buf + cached };
+    (total, a)
+}
+
+#[allow(dead_code)]
+pub fn meminfo() -> (u64, u64) {
+    let (total, a) = meminfo_kb();
     (total.saturating_sub(a) / 1024, total / 1024)
+}
+
+pub fn zram_kb() -> (u64, u64) {
+    let disk_b: u64 = fs::read_to_string("/sys/block/zram0/disksize")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    if disk_b == 0 {
+        return (0, 0);
+    }
+    let used_kb: u64 = fs::read_to_string("/proc/swaps")
+        .unwrap_or_default()
+        .lines()
+        .find(|l| l.starts_with("/dev/zram0"))
+        .and_then(|l| l.split_whitespace().nth(3))
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(0);
+    (disk_b / 1024, used_kb)
 }
 
 pub fn net_bytes(iface: &str) -> (u64, u64) {
@@ -138,7 +162,7 @@ pub fn conntrack_count() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn ports_info() -> Vec<(&'static str, bool, i32)> {
+pub fn ports_info() -> Vec<(&'static str, bool, i32, bool)> {
     // Archer AX10 v2: eth0 = WAN, eth4..eth1 = LAN1..LAN4
     let map = [
         ("WAN", "eth0"),
@@ -156,7 +180,10 @@ pub fn ports_info() -> Vec<(&'static str, bool, i32)> {
             .ok()
             .and_then(|s| s.trim().parse::<i32>().ok())
             .unwrap_or(if carrier { 1000 } else { 0 });
-        out.push((label, carrier, speed));
+        let full = fs::read_to_string(format!("/sys/class/net/{ifname}/duplex"))
+            .map(|s| s.trim() == "full")
+            .unwrap_or(carrier);
+        out.push((label, carrier, speed, full));
     }
     out
 }
