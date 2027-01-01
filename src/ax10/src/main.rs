@@ -23,7 +23,7 @@ const INDEX_HTML: &[u8] = include_bytes!("../../www/index.html");
 const APP_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"));
 const APP_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.css.gz"));
 const ICON_SVG: &[u8] = include_bytes!("../../www/icon.svg");
-const VERSION: &str = "0.10-ax10";
+const VERSION: &str = "0.11-ax10";
 
 fn wg_running() -> bool {
     std::path::Path::new("/sys/class/net/wg0").exists() || pid_running("wireguard-go")
@@ -114,7 +114,7 @@ impl App {
             .collect();
         let wan_j = format!(
             "{{\"cable\":{},\"proto\":{},\"ip\":{},\"gw\":{},\"clash\":false,\"up\":{},\"rx\":{},\"tx\":{},\"ip6\":\"\",\"net6\":\"\",\"dns\":[{}],\"speed\":{},\"full\":{}}}",
-            if ap_mode || wan_cable { "true" } else { "false" },
+            if wan_cable { "true" } else { "false" },
             q(wan_proto),
             q(wan_ip),
             q(wan_gw),
@@ -122,8 +122,8 @@ impl App {
             rx_tot,
             tx_tot,
             dns_list.join(","),
-            wan_speed,
-            if wan_full { "true" } else { "false" },
+            if wan_cable { wan_speed } else { 0 },
+            if wan_cable && wan_full { "true" } else { "false" },
         );
 
         let cpu_h: Vec<String> = self.stats.cpu_hist.iter().map(|x| x.to_string()).collect();

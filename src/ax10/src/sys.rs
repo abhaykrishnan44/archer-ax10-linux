@@ -214,13 +214,13 @@ pub fn conntrack_count() -> u64 {
 }
 
 pub fn ports_info() -> Vec<(&'static str, bool, i32, bool)> {
-    // Archer AX10 v2: eth0 = WAN, eth4..eth1 = LAN1..LAN4
+    // Archer AX10 v2: eth0 = WAN, eth1 = LAN1 (closest to WAN) .. eth4 = LAN4
     let map = [
         ("WAN", "eth0"),
-        ("LAN1", "eth4"),
-        ("LAN2", "eth3"),
-        ("LAN3", "eth2"),
-        ("LAN4", "eth1"),
+        ("LAN1", "eth1"),
+        ("LAN2", "eth2"),
+        ("LAN3", "eth3"),
+        ("LAN4", "eth4"),
     ];
     let mut out = Vec::with_capacity(5);
     for (label, ifname) in map {
@@ -340,7 +340,7 @@ pub fn apply_leds(st: &crate::store::Store) {
         "off" => false,
         _ => auto_val,
     };
-    let wan_ok = ap || carrier_up("eth0");
+    let wan_link = carrier_up("eth0");
     let lan_any = ["eth1", "eth2", "eth3", "eth4"].iter().any(|i| carrier_up(i));
     write_led("power", resolve("led.power", true));
     write_led("wl2.4g", resolve("led.wlan2g", iface_up("wl1")));
@@ -350,8 +350,8 @@ pub fn apply_leds(st: &crate::store::Store) {
         "on" => { write_led("internet:blue", true); write_led("internet:org", false); }
         "off" => { write_led("internet:blue", false); write_led("internet:org", false); }
         _ => {
-            write_led("internet:blue", wan_ok);
-            write_led("internet:org", !wan_ok);
+            write_led("internet:blue", wan_link);
+            write_led("internet:org", !ap && !wan_link);
         }
     }
     // WPS stays off unless explicitly forced ON
