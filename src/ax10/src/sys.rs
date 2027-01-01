@@ -301,11 +301,21 @@ pub fn send_wol(mac: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn write_led(name: &str, on: bool) {
+fn write_led_raw(name: &str, on: bool) {
     let p = format!("/sys/class/leds/{name}/brightness");
     if std::path::Path::new(&p).exists() {
         // AX10 bcm63xx_led.c uses max_brightness=8 (0 = off, 8 = full on)
         let _ = fs::write(&p, if on { "8\n" } else { "0\n" });
+    }
+}
+
+fn pulse_led_off_then_on(name: &str, ms: u32) {
+    let bp = format!("/sys/class/leds/{name}/brightness");
+    let tp = format!("/sys/class/leds/{name}/timer");
+    if std::path::Path::new(&bp).exists() && std::path::Path::new(&tp).exists() {
+        // Brief off pulse, then bcm63xx_led.c timer turns LED back ON after `ms`
+        let _ = fs::write(&bp, "0\n");
+        let _ = fs::write(&tp, format!("{ms} 1\n"));
     }
 }
 
@@ -323,45 +333,175 @@ fn carrier_up(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Apply Archer AX10 v2.0/v2.8 (TP6750_AX1500V1) front-panel LED state.
-/// Exact sysfs entries from boardparms_63178.c / bp_funcs.c:
-/// power (GPIO 9), wl2.4g (56), wl5g (47), lan (21), internet:blue (57), internet:org (49), wps (51).
+fn total_bytes(ifaces: &[&str]) -> u64 {
+    ifaces.iter().map(|i| { let (r, t) = net_bytes(i); r.saturating_add(t) }).sum()
+}
+
+/// Cached front-panel LED controller for Archer AX10 v2.0/v2.8 (TP6750_AX1500V1).
+/// Only writes sysfs when state changes (matching archer-c64-linux lamp() pattern),
+/// and supports `activity` blinking via bcm63xx_led.c's hardware-free `timer` attribute.
+pub struct LedCtrl {
+    // 0: power, 1: wl2.4g, 2: wl5g, 3: lan, 4: internet:blue, 5: internet:org, 6: wps
+    last: [Option<bool>; 7],
+    prev_bytes: [u64; 4], // 0: wl1, 1: wl0, 2: lan(eth1..4), 3: wan(eth0)
+}
+
+impl LedCtrl {
+    pub fn new() -> Self {
+        Self { last: [None; 7], prev_bytes: [0; 4] }
+    }
+
+    fn set(&mut self, idx: usize, name: &str, on: bool) {
+        if self.last[idx] == Some(on) {
+            return;
+        }
+        write_led_raw(name, on);
+        self.last[idx] = Some(on);
+    }
+
+    pub fn invalidate(&mut self) {
+        self.last = [None; 7];
+    }
+
+    pub fn apply(&mut self, st: &crate::store::Store) {
+        let master = st.get("led.on") != "0" && st.get("sys.led") != "0";
+        if !master {
+            let names = ["power", "wl2.4g", "wl5g", "lan", "internet:blue", "internet:org", "wps"];
+            for (i, n) in names.iter().enumerate() {
+                self.set(i, n, false);
+            }
+            return;
+        }
+        let ap = st.get("sys.mode") == "ap";
+        let wan_link = carrier_up("eth0");
+        let lan_any = ["eth1", "eth2", "eth3", "eth4"].iter().any(|i| carrier_up(i));
+        let w2_up = iface_up("wl1");
+        let w5_up = iface_up("wl0");
+
+        let b_cur = [
+            total_bytes(&["wl1"]),
+            total_bytes(&["wl0"]),
+            total_bytes(&["eth1", "eth2", "eth3", "eth4"]),
+            total_bytes(&["eth0"]),
+        ];
+        let active = [
+            self.prev_bytes[0] > 0 && b_cur[0] != self.prev_bytes[0],
+            self.prev_bytes[1] > 0 && b_cur[1] != self.prev_bytes[1],
+            self.prev_bytes[2] > 0 && b_cur[2] != self.prev_bytes[2],
+            self.prev_bytes[3] > 0 && b_cur[3] != self.prev_bytes[3],
+        ];
+        self.prev_bytes = b_cur;
+
+        let pwr_on = match st.get("led.power") { "off" => false, _ => true };
+        self.set(0, "power", pwr_on);
+        let mut apply_one = |idx: usize, name: &str, key: &str, auto_val: bool, act_idx: usize| {
+            match st.get(key) {
+                "on" => self.set(idx, name, true),
+                "off" => self.set(idx, name, false),
+                "activity" if auto_val => {
+                    if active[act_idx] {
+                        pulse_led_off_then_on(name, 80);
+                        self.last[idx] = Some(true);
+                    } else {
+                        self.set(idx, name, true);
+                    }
+                }
+                _ => self.set(idx, name, auto_val),
+            }
+        };
+        apply_one(1, "wl2.4g", "led.wlan2g", w2_up, 0);
+        apply_one(2, "wl5g", "led.wlan5g", w5_up, 1);
+        apply_one(3, "lan", "led.lan", lan_any, 2);
+        match st.get("led.wan") {
+            "on" => {
+                self.set(4, "internet:blue", true);
+                self.set(5, "internet:org", false);
+            }
+            "off" => {
+                self.set(4, "internet:blue", false);
+                self.set(5, "internet:org", false);
+            }
+            "activity" => {
+                if wan_link {
+                    if active[3] {
+                        pulse_led_off_then_on("internet:blue", 80);
+                        self.last[4] = Some(true);
+                    } else {
+                        self.set(4, "internet:blue", true);
+                    }
+                    self.set(5, "internet:org", false);
+                } else {
+                    self.set(4, "internet:blue", false);
+                    self.set(5, "internet:org", !ap);
+                }
+            }
+            _ => {
+                self.set(4, "internet:blue", wan_link);
+                self.set(5, "internet:org", !ap && !wan_link);
+            }
+        }
+        // WPS stays off unless explicitly forced ON
+        self.set(6, "wps", st.get("led.wps") == "on");
+    }
+}
+
+pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let parts: Vec<&str> = s.trim().split(':').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut out = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() {
+        out[i] = u8::from_str_radix(p, 16).ok()?;
+    }
+    Some(out)
+}
+
+pub fn iface_mac(name: &str) -> [u8; 6] {
+    fs::read_to_string(format!("/sys/class/net/{name}/address"))
+        .ok()
+        .and_then(|s| parse_mac(&s))
+        .unwrap_or([0; 6])
+}
+
+/// Query Broadcom `wl` for BSSID, channel, and connected stations + RSSI (for OpenWrt usteer).
+pub fn wl_radio_info(ifname: &str) -> Option<([u8; 6], u32, Vec<([u8; 6], i32)>)> {
+    if !iface_up(ifname) {
+        return None;
+    }
+    let bssid_s = run("wl", &["-i", ifname, "bssid"]);
+    let bssid = parse_mac(&bssid_s).unwrap_or_else(|| iface_mac(ifname));
+    if bssid == [0; 6] {
+        return None;
+    }
+    let ch_s = run("wl", &["-i", ifname, "chanspec"]);
+    let ch: u32 = ch_s
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|t| !t.is_empty())
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(0);
+    let mut stas = Vec::new();
+    for line in run("wl", &["-i", ifname, "assoclist"]).lines() {
+        if let Some(mstr) = line.split_whitespace().nth(1) {
+            if let Some(mac) = parse_mac(mstr) {
+                let rssi_s = run("wl", &["-i", ifname, "rssi", mstr]);
+                let rssi: i32 = rssi_s.trim().parse().unwrap_or(-65);
+                stas.push((mac, rssi));
+            }
+        }
+    }
+    Some((bssid, ch, stas))
+}
+
+#[allow(dead_code)]
 pub fn apply_leds(st: &crate::store::Store) {
-    let master = st.get("led.on") != "0" && st.get("sys.led") != "0";
-    if !master {
-        for n in ["power", "wl2.4g", "wl5g", "lan", "internet:blue", "internet:org", "wps"] {
-            write_led(n, false);
-        }
-        return;
-    }
-    let ap = st.get("sys.mode") == "ap";
-    let resolve = |key: &str, auto_val: bool| match st.get(key) {
-        "on" => true,
-        "off" => false,
-        _ => auto_val,
-    };
-    let wan_link = carrier_up("eth0");
-    let lan_any = ["eth1", "eth2", "eth3", "eth4"].iter().any(|i| carrier_up(i));
-    write_led("power", resolve("led.power", true));
-    write_led("wl2.4g", resolve("led.wlan2g", iface_up("wl1")));
-    write_led("wl5g", resolve("led.wlan5g", iface_up("wl0")));
-    write_led("lan", resolve("led.lan", lan_any));
-    match st.get("led.wan") {
-        "on" => { write_led("internet:blue", true); write_led("internet:org", false); }
-        "off" => { write_led("internet:blue", false); write_led("internet:org", false); }
-        _ => {
-            write_led("internet:blue", wan_link);
-            write_led("internet:org", !ap && !wan_link);
-        }
-    }
-    // WPS stays off unless explicitly forced ON
-    write_led("wps", st.get("led.wps") == "on");
+    LedCtrl::new().apply(st);
 }
 
 #[allow(dead_code)]
 pub fn set_leds(on: bool) {
     for n in ["power", "wl2.4g", "wl5g", "lan", "internet:blue", "internet:org", "wps"] {
-        write_led(n, on && n != "internet:org" && n != "wps");
+        write_led_raw(n, on && n != "internet:org" && n != "wps");
     }
 }
 

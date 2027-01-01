@@ -8,8 +8,8 @@ mod usteer;
 use crypto::{ct_eq, hash_password, hex, rand_bytes};
 use json::flat;
 use store::Store;
-use sys::{conntrack_count, loadavg, meminfo_kb, net_bytes, pid_running, ports_info, procs_list, run, send_wol, uptime_secs, verify_bcmtag_image, zram_kb, zram_stats, Stats};
-use usteer::Usteer;
+use sys::{conntrack_count, iface_mac, loadavg, meminfo_kb, net_bytes, pid_running, ports_info, procs_list, run, send_wol, uptime_secs, verify_bcmtag_image, wl_radio_info, zram_kb, zram_stats, LedCtrl, Stats};
+use usteer::{build_nr_hex, freq_mhz, mac_colon, op_class, LocalNode, Usteer};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
@@ -23,7 +23,7 @@ const INDEX_HTML: &[u8] = include_bytes!("../../www/index.html");
 const APP_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"));
 const APP_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.css.gz"));
 const ICON_SVG: &[u8] = include_bytes!("../../www/icon.svg");
-const VERSION: &str = "0.11-ax10";
+const VERSION: &str = "0.12-ax10";
 
 fn wg_running() -> bool {
     std::path::Path::new("/sys/class/net/wg0").exists() || pid_running("wireguard-go")
@@ -33,6 +33,7 @@ struct App {
     store: Store,
     stats: Stats,
     usteer: Usteer,
+    leds: LedCtrl,
     sessions: BTreeMap<String, Instant>,
     logs: VecDeque<String>,
     pending_fw: Option<Vec<u8>>,
@@ -135,11 +136,11 @@ impl App {
             .map(|(r, t)| format!("[{r},{t}]"))
             .collect();
         let mut peers_j = String::from("[");
-        for (i, p) in self.usteer.peers.values().enumerate() {
+        for (i, p) in self.usteer.peers.iter().enumerate() {
             if i > 0 { peers_j.push(','); }
             peers_j.push_str(&format!(
-                "{{\"name\":{},\"bssid\":{},\"chan\":0,\"assoc\":0,\"age\":{}}}",
-                q(&p.host), q(&p.addr), p.seen.elapsed().as_secs()
+                "{{\"name\":{},\"bssid\":{},\"chan\":{},\"assoc\":{},\"load\":{},\"freq\":{},\"age\":{}}}",
+                q(&p.name), q(&mac_colon(&p.bssid)), p.channel, p.n_assoc, p.load, p.freq, p.seen.elapsed().as_secs()
             ));
         }
         peers_j.push(']');
@@ -328,6 +329,8 @@ impl App {
                     }
                     self.store.set(k, sv);
                 }
+                self.leds.invalidate();
+                self.leds.apply(&self.store);
                 let res = self.store.save();
                 self.log("Config saved & applied");
                 apply::apply_all(&self.store);
@@ -748,11 +751,12 @@ fn handle_client(mut stream: TcpStream, app: Arc<Mutex<App>>) {
 
 fn main() {
     let store = Store::load();
-    let uport: u16 = store.get("usteer.port").parse().unwrap_or(16720);
+    let mac = iface_mac("br-lan");
     let mut app = App {
         store,
         stats: Stats::new(),
-        usteer: Usteer::new(uport),
+        usteer: Usteer::new(mac),
+        leds: LedCtrl::new(),
         sessions: BTreeMap::new(),
         logs: VecDeque::with_capacity(200),
         pending_fw: None,
@@ -775,49 +779,93 @@ fn main() {
 
     let app = Arc::new(Mutex::new(app));
     let bg = Arc::clone(&app);
-    thread::spawn(move || loop {
-        thread::sleep(Duration::from_secs(5));
-        let mut a = bg.lock().unwrap();
-        let mode = a.store.get("sys.mode").to_string();
-        let iface = if mode == "router" { "eth0" } else { "br-lan" };
-        a.stats.sample(iface);
-        sys::apply_leds(&a.store);
-        let uen = a.store.get("usteer.on") == "1";
-        let host = a.store.get("sys.name").to_string();
-        let md = a.store.get("wifi.md").to_string();
-        let s2 = a.store.get("wifi.2.ssid").to_string();
-        let s5 = a.store.get("wifi.5.ssid").to_string();
-        a.usteer.poll(uen, &host, &md, &s2, &s5);
-
-        // Daily Adblock sync
-        if a.store.get("dns.adblock") == "1" {
-            let due = a.last_adblock.map(|t| t.elapsed() >= Duration::from_secs(86400)).unwrap_or(true);
-            if due {
-                a.last_adblock = Some(Instant::now());
-                let st_clone = Store { map: a.store.map.clone(), saved: a.store.saved };
-                drop(a);
-                let res = apply::update_adblock(&st_clone);
-                let mut a2 = bg.lock().unwrap();
-                match res {
-                    Ok(n) => { a2.adblock_count = n; a2.log(&format!("Adblock updated: {n} domains")); }
-                    Err(e) => a2.log(&format!("Adblock failed: {e}")),
+    thread::spawn(move || {
+        let mut ticks: u32 = 0;
+        loop {
+            thread::sleep(Duration::from_secs(2));
+            ticks = ticks.wrapping_add(1);
+            let mut a = bg.lock().unwrap();
+            let a_ref = &mut *a;
+            a_ref.leds.apply(&a_ref.store);
+            let uen = a.store.get("usteer.on") == "1" || a.store.get("wifi.usteer") == "1";
+            if uen {
+                let s2 = a.store.get("wifi.2.ssid").to_string();
+                let s5 = a.store.get("wifi.5.ssid").to_string();
+                let filter = if !s2.is_empty() { s2.clone() } else { s5.clone() };
+                a.usteer.poll(Duration::from_secs(45), &filter);
+                if a.usteer.send_due(Duration::from_secs(5)) {
+                    let host = a.store.get("sys.name").to_string();
+                    drop(a);
+                    let mut nodes = Vec::new();
+                    let now_i = Instant::now();
+                    for (ifn, five, ssid) in [("wl1", false, s2), ("wl0", true, s5)] {
+                        if let Some((bssid, ch, live)) = wl_radio_info(ifn) {
+                            let oc = op_class(ch);
+                            nodes.push((format!("{host}-{ifn}"), ssid, bssid, freq_mhz(ch), ch, oc, five, live));
+                        }
+                    }
+                    let mut a2 = bg.lock().unwrap();
+                    let local: Vec<LocalNode> = nodes
+                        .into_iter()
+                        .map(|(name, ssid, bssid, freq, channel, op_class_v, five, live)| {
+                            let stas = a2.usteer.track_stas(&name, &live, now_i);
+                            LocalNode {
+                                nr_hex: build_nr_hex(bssid, op_class_v, channel, five),
+                                name,
+                                ssid,
+                                bssid,
+                                freq,
+                                channel,
+                                op_class: op_class_v,
+                                max_assoc: 0,
+                                stas,
+                            }
+                        })
+                        .collect();
+                    let bcast = std::net::Ipv4Addr::BROADCAST;
+                    a2.usteer.broadcast(bcast, &local);
+                    continue;
                 }
+            } else {
+                a.usteer.stop();
+            }
+            if ticks % 3 != 0 {
                 continue;
             }
-        }
-        // Periodic DDNS
-        if a.store.get("ddns.on") == "1" {
-            let iv: u64 = a.store.get("ddns.interval").parse().unwrap_or(1800).max(300);
-            let due = a.last_ddns.map(|t| t.elapsed() >= Duration::from_secs(iv)).unwrap_or(true);
-            if due {
-                a.last_ddns = Some(Instant::now());
-                let st_clone = Store { map: a.store.map.clone(), saved: a.store.saved };
-                drop(a);
-                let res = apply::run_ddns(&st_clone);
-                let mut a2 = bg.lock().unwrap();
-                match res {
-                    Ok(r) => a2.log(&format!("DDNS ok: {r}")),
-                    Err(e) => a2.log(&format!("DDNS err: {e}")),
+            let mode = a.store.get("sys.mode").to_string();
+            let iface = if mode == "router" { "eth0" } else { "br-lan" };
+            a.stats.sample(iface);
+
+            // Daily Adblock sync
+            if a.store.get("dns.adblock") == "1" {
+                let due = a.last_adblock.map(|t| t.elapsed() >= Duration::from_secs(86400)).unwrap_or(true);
+                if due {
+                    a.last_adblock = Some(Instant::now());
+                    let st_clone = Store { map: a.store.map.clone(), saved: a.store.saved };
+                    drop(a);
+                    let res = apply::update_adblock(&st_clone);
+                    let mut a2 = bg.lock().unwrap();
+                    match res {
+                        Ok(n) => { a2.adblock_count = n; a2.log(&format!("Adblock updated: {n} domains")); }
+                        Err(e) => a2.log(&format!("Adblock failed: {e}")),
+                    }
+                    continue;
+                }
+            }
+            // Periodic DDNS
+            if a.store.get("ddns.on") == "1" {
+                let iv: u64 = a.store.get("ddns.interval").parse().unwrap_or(1800).max(300);
+                let due = a.last_ddns.map(|t| t.elapsed() >= Duration::from_secs(iv)).unwrap_or(true);
+                if due {
+                    a.last_ddns = Some(Instant::now());
+                    let st_clone = Store { map: a.store.map.clone(), saved: a.store.saved };
+                    drop(a);
+                    let res = apply::run_ddns(&st_clone);
+                    let mut a2 = bg.lock().unwrap();
+                    match res {
+                        Ok(r) => a2.log(&format!("DDNS ok: {r}")),
+                        Err(e) => a2.log(&format!("DDNS err: {e}")),
+                    }
                 }
             }
         }

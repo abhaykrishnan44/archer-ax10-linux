@@ -2,6 +2,9 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=../www");
+    for name in ["index.html", "icon.svg", "app.js", "app.css"] {
+        println!("cargo:rerun-if-changed=../www/{name}");
+    }
     let out = std::env::var("OUT_DIR").expect("OUT_DIR");
     for name in ["app.js", "app.css"] {
         let src = format!("../www/{name}");
