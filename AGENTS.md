@@ -11,7 +11,12 @@ Guidance for AI coding agents and human contributors continuing work on this rep
 3. **Never touch `radio_bk` (`0xfc0000`) or `user-config` (`0xf50000`).**
    - Runtime configuration is persisted exclusively in the unused `128 KB` `icons` partition (`0xf70000`) via `nvrammanager`.
 4. **Always test custom kernels over UART + `CFE> f` first.**
-   - Do not rely on web UI flashing for kernel changes until you have UART access to `CFE>` ready for instant rollback.
+   - Do not rely on SSH or web UI flashing for kernel changes until you have UART access to `CFE>` ready for instant rollback.
+   - For verified userspace/config-only updates (once SSH key auth is active), flashing over SSH works cleanly:
+     ```sh
+     ssh root@192.168.0.1 'cat > /tmp/fw_upgrade.bin' < ax10-X.Y.bin
+     ssh root@192.168.0.1 'nvrammanager -w /tmp/fw_upgrade.bin -p os-image && reboot'
+     ```
 
 ## Kernel & ABI Rules (Linux `4.1.52`)
 - **Required `vermagic`:** `4.1.52 SMP preempt mod_unload ARMv7 p2v8`
@@ -27,6 +32,14 @@ Guidance for AI coding agents and human contributors continuing work on this rep
 - **Broadcom kernel image header:** `struct.pack("<III4sI", 0xc0018000, 0xc0018000, len(lz), b"BRCM", 0)` + `lzma.FORMAT_ALONE` (`lc=1, lp=2, pb=2`, `4 MiB` dict, **explicit** 64-bit uncompressed length in bytes 5–13).
 - **Load order:** `nf_nat_redirect` must precede `xt_REDIRECT` in `/etc/modules.d/43-ipt-nat-extra`.
 - **Disabled legacy surfaces:** keep `PPTP`, `L2TP`, `PPPOL2TP`, and unused NAT/conntrack ALGs (`AMANDA`, `H323`, `IRC`, `RTSP`, `SIP`, `TFTP`) disabled. `CONFIG_NET_UDP_TUNNEL=m` is enabled via `CONFIG_NET_FOU=m` (for `wireguard.ko`) without pulling in `L2TP`.
+- **Required `4.1.52` runtime fixes (do not revert):**
+  - `net/ipv4/tcp_ipv4.c`: disable `BLOG_TCP4_LOCALPHY` (`blog_skip` when `skb->blog_p` is set) so local TCP RX never hits the `bcm_tcp_v4_recv` shortcut.
+  - `net/ipv4/tcp_input.c`: bypass `tcp_try_coalesce` (`return false;`) to prevent multi-segment TCP RX payload corruption of `struct net_device` (`dev_hard_start_xmit+0xf0` / `__neigh_create`).
+  - `drivers/char/random.c`: guard the `60s` `random_min_urandom_seed` check with `r->initialized &&` so `nonblocking_pool` initializes immediately during early boot when `seed_entropy()` feeds `RNDADDENTROPY`.
+- **Dropbear v2026.95 runtime layout:**
+  - Isolate musl runtime libraries (`libz.so.1`, `libutmps.so.0.1`, `libskarnet.so.2.16`) under `/usr/lib/musl` with `/etc/ld-musl-armhf.path` so glibc's `/usr/lib/libz.so.1` is untouched.
+  - Keep `/` and `/root` at `0755`, mount a `0700` `tmpfs` at `/run` (`chmod 700 /run`), symlink `/etc/dropbear -> /run`, and pass `-D /run` (Dropbear v2026.95 rejects `/tmp/dropbear` because `/tmp` is `01777`).
+  - Persist the ED25519 host key as `ssh.hostkey` (hex) in `icons`, hidden from `/api/config` and blocked in `/api/set`.
 
 ## Repository Layout
 - `src/ax10/` — pure-Rust (`std`-only, zero external crates) static ARMv7 musl daemon & HTTP API server (`main.rs`, `store.rs`, `apply.rs`, `sys.rs`, `usteer.rs`, `crypto.rs`, `json.rs`).
@@ -40,11 +53,12 @@ Guidance for AI coding agents and human contributors continuing work on this rep
 ## Build & Verify Commands
 - **Compile `ax10` (Docker `rust:1.85-slim`):**
   ```sh
-  docker run --rm -v "$PWD/src:/src" -v "$PWD/../pkg_cache:/pkg" rust:1.85-slim sh -c '
+  docker run --rm -v "$PWD/src:/src" -v "$PWD/../pkg_cache:/pkg" rust:1.85-slim bash -c '
+    set -euo pipefail
     rustup target add armv7-unknown-linux-musleabihf >/dev/null
-    apt-get update -qq && apt-get install -y -qq gcc-arm-linux-gnueabihf musl-tools >/dev/null
     cd /src/ax10
-    CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=arm-linux-gnueabihf-gcc cargo build --release --target armv7-unknown-linux-musleabihf
+    cargo test
+    CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=rust-lld cargo build --release --target armv7-unknown-linux-musleabihf
     cp target/armv7-unknown-linux-musleabihf/release/ax10 /pkg/ax10
   '
   ```
