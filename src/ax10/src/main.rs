@@ -23,7 +23,7 @@ const INDEX_HTML: &[u8] = include_bytes!("../../www/index.html");
 const APP_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"));
 const APP_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.css.gz"));
 const ICON_SVG: &[u8] = include_bytes!("../../www/icon.svg");
-const VERSION: &str = "0.21-ax10";
+const VERSION: &str = "0.22-ax10";
 
 fn wg_running() -> bool {
     std::path::Path::new("/sys/class/net/wg0").exists() || pid_running("wireguard-go")
@@ -65,7 +65,7 @@ impl App {
         let mut s = String::from("{");
         let mut first = true;
         for (k, v) in &self.store.map {
-            if k == "admin.hash" || k == "admin.salt" || k.starts_with("prof.") {
+            if k == "admin.hash" || k == "admin.salt" || k == "ssh.hostkey" || k.starts_with("prof.") {
                 continue;
             }
             if !first { s.push(','); }
@@ -324,7 +324,7 @@ impl App {
                     return (400, "-".into(), "{\"error\":\"bad json\"}".into());
                 };
                 for (k, sv) in &map {
-                    if k.starts_with("admin.") || k.starts_with("prof.") {
+                    if k.starts_with("admin.") || k.starts_with("prof.") || k == "ssh.hostkey" {
                         continue;
                     }
                     self.store.set(k, sv);
@@ -464,7 +464,11 @@ impl App {
                 let act = g(&map, "act");
                 let on = if act == "stop" || act == "disable" { "0" } else { "1" };
                 match name.as_str() {
-                    "dropbear" => { self.store.set("ssh.on", on); apply::apply_ssh(&self.store); }
+                    "dropbear" => {
+                        self.store.set("ssh.on", on);
+                        if on == "1" { apply::ensure_hostkey(&mut self.store); }
+                        apply::apply_ssh(&self.store);
+                    }
                     "wireguard" => { self.store.set("wg.on", on); apply::apply_wireguard(&self.store); }
                     "usteer" => { self.store.set("usteer.on", on); }
                     "adblock" => { self.store.set("dns.adblock", on); apply::apply_dns(&self.store); }
@@ -766,6 +770,9 @@ fn main() {
     };
     app.log(&format!("ax10 {VERSION} started (mode={})", app.store.get("sys.mode")));
     if app.store.is_setup() {
+        if app.store.get("ssh.on") == "1" {
+            apply::ensure_hostkey(&mut app.store);
+        }
         apply::apply_all(&app.store);
     } else {
         // First boot: bring up LAN bridge & 5 Gigabit ports at default IP (192.168.0.1/24) + open firewall

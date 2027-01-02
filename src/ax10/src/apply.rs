@@ -86,10 +86,47 @@ fn seed_entropy() {
     }
 }
 
+const HOSTKEY_PATH: &str = "/run/dropbear_ed25519_host_key";
+
+pub fn ensure_hostkey(st: &mut Store) {
+    let _ = fs::create_dir_all("/run");
+    let _ = run("chmod", &["700", "/run"]);
+    let saved = st.get("ssh.hostkey").to_string();
+    if !saved.is_empty() {
+        if let Some(bytes) = crate::crypto::unhex(&saved) {
+            if fs::write(HOSTKEY_PATH, &bytes).is_ok() {
+                let _ = run("chmod", &["600", HOSTKEY_PATH]);
+                let _ = fs::write("/dev/console", "SSH: restored persistent ed25519 host key\n");
+                return;
+            }
+        }
+    }
+    seed_entropy();
+    if !std::path::Path::new(HOSTKEY_PATH).exists() {
+        let _ = run("dropbearkey", &["-t", "ed25519", "-f", HOSTKEY_PATH]);
+    }
+    let _ = run("chmod", &["600", HOSTKEY_PATH]);
+    if let Ok(bytes) = fs::read(HOSTKEY_PATH) {
+        if !bytes.is_empty() {
+            st.set("ssh.hostkey", &crate::crypto::hex(&bytes));
+            let _ = st.save();
+            let _ = fs::write("/dev/console", "SSH: generated & persisted ed25519 host key\n");
+        }
+    }
+}
+
 pub fn apply_ssh(st: &Store) {
     let dir = "/run";
     let _ = fs::create_dir_all(dir);
     let _ = run("chmod", &["700", dir]);
+    // Restore persisted host key if missing (e.g. after manual cleanup)
+    if !std::path::Path::new(HOSTKEY_PATH).exists() {
+        if let Some(bytes) = crate::crypto::unhex(st.get("ssh.hostkey")) {
+            if !bytes.is_empty() && fs::write(HOSTKEY_PATH, &bytes).is_ok() {
+                let _ = run("chmod", &["600", HOSTKEY_PATH]);
+            }
+        }
+    }
     let mut keys: Vec<String> = Vec::new();
     for (k, v) in &st.map {
         if (k == "ssh.keys" || k.starts_with("ssh.key.")) && !v.trim().is_empty() {
@@ -108,7 +145,11 @@ pub fn apply_ssh(st: &Store) {
     let _ = run("killall", &["dropbear"]);
     if st.get("ssh.on") == "1" {
         seed_entropy();
-        let mut args = vec!["-R", "-D", dir, "-p", "22"];
+        let mut args = if std::path::Path::new(HOSTKEY_PATH).exists() {
+            vec!["-r", HOSTKEY_PATH, "-D", dir, "-p", "22"]
+        } else {
+            vec!["-R", "-D", dir, "-p", "22"]
+        };
         if st.get("ssh.pwauth") == "0" {
             args.push("-s");
         }
