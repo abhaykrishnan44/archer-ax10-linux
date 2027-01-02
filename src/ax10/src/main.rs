@@ -23,7 +23,7 @@ const INDEX_HTML: &[u8] = include_bytes!("../../www/index.html");
 const APP_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"));
 const APP_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.css.gz"));
 const ICON_SVG: &[u8] = include_bytes!("../../www/icon.svg");
-const VERSION: &str = "0.13-ax10";
+const VERSION: &str = "0.21-ax10";
 
 fn wg_running() -> bool {
     std::path::Path::new("/sys/class/net/wg0").exists() || pid_running("wireguard-go")

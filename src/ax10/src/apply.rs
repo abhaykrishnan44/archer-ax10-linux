@@ -7,7 +7,6 @@ use std::process::Command;
 
 pub fn apply_all(st: &Store) {
     apply_hostname_tz(st);
-    apply_ssh(st);
     apply_network(st);
     apply_firewall(st);
     apply_dns(st);
@@ -16,6 +15,7 @@ pub fn apply_all(st: &Store) {
     apply_cron(st);
     crate::sys::apply_zram(st);
     crate::sys::apply_leds(st);
+    apply_ssh(st);
 }
 
 pub fn apply_hostname_tz(st: &Store) {
@@ -29,16 +29,86 @@ pub fn apply_hostname_tz(st: &Store) {
     }
 }
 
+fn seed_entropy() {
+    use std::io::Read;
+    use std::os::unix::io::AsRawFd;
+    use std::time::Instant;
+    let avail: u32 = fs::read_to_string("/proc/sys/kernel/random/entropy_avail")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    if avail >= 256 {
+        return;
+    }
+    // Mix boot-time proc state + high-res timing jitter into input_pool (urngd-style)
+    let mut raw = Vec::with_capacity(2048);
+    for p in ["/proc/interrupts", "/proc/stat", "/proc/uptime", "/proc/meminfo", "/proc/net/dev"] {
+        if let Ok(b) = fs::read(p) {
+            raw.extend_from_slice(&b);
+        }
+    }
+    let t0 = Instant::now();
+    for i in 0..128u32 {
+        let _ = fs::read_to_string("/proc/uptime");
+        let ns = t0.elapsed().as_nanos() as u64;
+        raw.extend_from_slice(&ns.to_le_bytes());
+        raw.extend_from_slice(&i.to_le_bytes());
+    }
+    let mut pool = [0u8; 64];
+    let h1 = crate::crypto::sha256(&raw);
+    pool[..32].copy_from_slice(&h1);
+    raw.extend_from_slice(&h1);
+    let h2 = crate::crypto::sha256(&raw);
+    pool[32..].copy_from_slice(&h2);
+    // struct rand_pool_info { int entropy_count; int buf_size; u8 buf[64]; }
+    #[repr(C)]
+    struct RandPoolInfo {
+        entropy_count: i32,
+        buf_size: i32,
+        buf: [u8; 64],
+    }
+    const RNDADDENTROPY: usize = 0x4008_5203;
+    extern "C" {
+        fn ioctl(fd: i32, req: usize, ...) -> i32;
+    }
+    if let Ok(f) = fs::OpenOptions::new().write(true).read(true).open("/dev/urandom") {
+        let info = RandPoolInfo {
+            entropy_count: 384,
+            buf_size: 64,
+            buf: pool,
+        };
+        unsafe {
+            let _ = ioctl(f.as_raw_fd(), RNDADDENTROPY, &info);
+        }
+        // Pull >128 bits so nonblocking_pool.initialized flips to 1 immediately
+        let mut sink = [0u8; 64];
+        let _ = (&f).read(&mut sink);
+    }
+}
+
 pub fn apply_ssh(st: &Store) {
-    let _ = fs::create_dir_all("/tmp/dropbear");
-    let keys = st.get("ssh.keys");
-    let _ = fs::write("/tmp/dropbear/authorized_keys", format!("{keys}\n"));
+    let dir = "/run";
+    let _ = fs::create_dir_all(dir);
+    let _ = run("chmod", &["700", dir]);
+    let mut keys: Vec<String> = Vec::new();
+    for (k, v) in &st.map {
+        if (k == "ssh.keys" || k.starts_with("ssh.key.")) && !v.trim().is_empty() {
+            for line in v.lines() {
+                let t = line.trim();
+                if !t.is_empty() && !keys.iter().any(|x| x == t) {
+                    keys.push(t.to_string());
+                }
+            }
+        }
+    }
+    let ak = format!("{dir}/authorized_keys");
+    let _ = fs::write(&ak, format!("{}\n", keys.join("\n")));
+    let _ = run("chmod", &["600", &ak]);
+    let _ = fs::write("/dev/console", format!("SSH: loaded {} authorized key(s)\n", keys.len()));
     let _ = run("killall", &["dropbear"]);
     if st.get("ssh.on") == "1" {
-        if !std::path::Path::new("/tmp/dropbear/dropbear_rsa_host_key").exists() {
-            let _ = run("dropbearkey", &["-t", "rsa", "-f", "/tmp/dropbear/dropbear_rsa_host_key", "-s", "2048"]);
-        }
-        let mut args = vec!["-r", "/tmp/dropbear/dropbear_rsa_host_key", "-p", "22"];
+        seed_entropy();
+        let mut args = vec!["-R", "-D", dir, "-p", "22"];
         if st.get("ssh.pwauth") == "0" {
             args.push("-s");
         }
