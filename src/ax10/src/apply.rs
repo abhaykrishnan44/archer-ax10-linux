@@ -14,8 +14,19 @@ pub fn apply_all(st: &Store) {
     apply_wireguard(st);
     apply_cron(st);
     crate::sys::apply_zram(st);
-    crate::sys::apply_leds(st);
     apply_ssh(st);
+}
+
+fn escape_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\r' | '\n' | '\0' => {}
+            '\\' | '"' => { out.push('\\'); out.push(c); }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 pub fn apply_hostname_tz(st: &Store) {
@@ -128,13 +139,11 @@ pub fn apply_ssh(st: &Store) {
         }
     }
     let mut keys: Vec<String> = Vec::new();
-    for (k, v) in &st.map {
-        if (k == "ssh.keys" || k.starts_with("ssh.key.")) && !v.trim().is_empty() {
-            for line in v.lines() {
-                let t = line.trim();
-                if !t.is_empty() && !keys.iter().any(|x| x == t) {
-                    keys.push(t.to_string());
-                }
+    for v in st.list_values("ssh.key") {
+        for line in v.lines() {
+            let t = line.trim();
+            if !t.is_empty() && !keys.iter().any(|x| x == t) {
+                keys.push(t.to_string());
             }
         }
     }
@@ -157,7 +166,7 @@ pub fn apply_ssh(st: &Store) {
     }
 }
 
-fn split_cidr(s: &str) -> (&str, u32) {
+pub fn split_cidr(s: &str) -> (&str, u32) {
     if let Some((ip, p)) = s.split_once('/') {
         (ip.trim(), p.trim().parse().unwrap_or(24))
     } else {
@@ -165,7 +174,7 @@ fn split_cidr(s: &str) -> (&str, u32) {
     }
 }
 
-fn prefix_to_mask(p: u32) -> String {
+pub fn prefix_to_mask(p: u32) -> String {
     let mask: u32 = if p == 0 { 0 } else { !0u32 << (32 - p.min(32)) };
     format!("{}.{}.{}.{}", (mask>>24)&255, (mask>>16)&255, (mask>>8)&255, mask&255)
 }
@@ -177,6 +186,9 @@ pub fn apply_network(st: &Store) {
     let lan_gw = st.get("lan.gw");
 
     let _ = run("killall", &["udhcpc", "pppd"]);
+
+    // Ensure loopback is up (required for ax10-dot 127.0.0.1:5353, dnsmasq, local services)
+    let _ = run("ifconfig", &["lo", "127.0.0.1", "netmask", "255.0.0.0", "up"]);
 
     // Power up all 5 Gigabit PHYs on BCM6750 switch & ensure valid MACs (stock driver starts ethX at 00:00:00:00:00:00)
     let _ = run("ethswctl", &["-c", "powerset-enable", "-v", "1"]);
@@ -222,9 +234,16 @@ pub fn apply_network(st: &Store) {
     if !lan_ip.is_empty() {
         let _ = run("ifconfig", &["br-lan", lan_ip, "netmask", &lan_mask, "up"]);
     }
-    if mode == "ap" && !lan_gw.is_empty() {
-        let _ = run("route", &["del", "default"]);
-        let _ = run("route", &["add", "default", "gw", lan_gw, "dev", "br-lan"]);
+    if mode == "ap" {
+        if st.get("ap.proto") == "dhcp" {
+            let _ = Command::new("udhcpc").args(["-i", "br-lan", "-b", "-p", "/var/run/udhcpc-br-lan.pid"]).spawn();
+        } else {
+            let gw = if !st.get("ap.gw").is_empty() { st.get("ap.gw") } else { lan_gw };
+            if !gw.is_empty() {
+                let _ = run("route", &["del", "default"]);
+                let _ = run("route", &["add", "default", "gw", gw, "dev", "br-lan"]);
+            }
+        }
     }
 
     // IPv6 toggle
@@ -245,18 +264,16 @@ pub fn apply_network(st: &Store) {
                 }
             }
             "pppoe" => {
-                let user = st.get("wan.ppp_user");
-                let pass = st.get("wan.ppp_pass");
+                let user = escape_quoted(st.get("wan.user"));
+                let pass = escape_quoted(st.get("wan.pass"));
                 let _ = fs::create_dir_all("/tmp/ppp");
-                let opts = format!(
-                    "plugin rp-pppoe.so eth0\nnoipdefault\ndefaultroute\nreplacedefaultroute\nusepeerdns\npersist\nmaxfail 0\nuser \"{}\"\npassword \"{}\"\n",
-                    user.replace('"', ""), pass.replace('"', "")
+                let mut opts = format!(
+                    "plugin rp-pppoe.so eth0\nnoipdefault\ndefaultroute\nreplacedefaultroute\nusepeerdns\npersist\nmaxfail 0\nuser \"{user}\"\npassword \"{pass}\"\n"
                 );
-                let _ = fs::write("/tmp/ppp/options.ax10", opts);
                 if st.get("wan.ipv6") == "1" {
-                    let _ = fs::write("/tmp/ppp/options.ax10",
-                        format!("{}\n+ipv6\nipv6cp-use-ipaddr\n", fs::read_to_string("/tmp/ppp/options.ax10").unwrap_or_default()));
+                    opts.push_str("\n+ipv6\nipv6cp-use-ipaddr\n");
                 }
+                let _ = fs::write("/tmp/ppp/options.ax10", opts);
                 let _ = Command::new("pppd").args(["file", "/tmp/ppp/options.ax10"]).spawn();
             }
             _ => {
@@ -298,7 +315,7 @@ pub fn apply_firewall(st: &Store) {
         let _ = run("iptables", &["-A", "FORWARD", "-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"]);
         let _ = run("iptables", &["-A", "FORWARD", "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu"]);
 
-        if st.get("dns.intercept") == "1" {
+        if st.get("dns.force") == "1" {
             let _ = run("iptables", &["-t", "nat", "-A", "PREROUTING", "-i", "br-lan", "-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", "53"]);
             let _ = run("iptables", &["-t", "nat", "-A", "PREROUTING", "-i", "br-lan", "-p", "tcp", "--dport", "53", "-j", "REDIRECT", "--to-ports", "53"]);
         }
@@ -317,52 +334,99 @@ pub fn apply_firewall(st: &Store) {
 }
 
 pub fn apply_dns(st: &Store) {
-    let _ = run("killall", &["dnsmasq"]);
+    let _ = run("killall", &["dnsmasq", "ax10-dot"]);
     let mode = st.get("sys.mode");
-    let need_dns = mode == "router" || st.get("dns.ap") == "1" || st.get("lan.dhcp") == "1";
+    let need_dns = mode == "router" || st.get("dns.ap") == "1" || st.get("dhcp.on") == "1";
     if !need_dns {
         return;
     }
     let mut conf = String::from(
         "no-resolv\nbind-dynamic\ninterface=br-lan\ncache-size=1000\nlog-queries=extra\nlog-facility=/tmp/dnsmasq.log\n"
     );
-    let up = match st.get("dns.up") {
-        "quad9" => &["9.9.9.9", "149.112.112.112"][..],
-        "google" => &["8.8.8.8", "8.8.4.4"][..],
-        _ => &["1.1.1.1", "1.0.0.1"][..],
+    let custom_parts: Vec<&str> = st.get("dns.custom").split('|').collect();
+    let custom_ip = custom_parts.first().copied().unwrap_or("").trim();
+    let custom_sni = custom_parts.get(1).copied().unwrap_or("").trim();
+    let custom_pin = custom_parts.get(2).copied().unwrap_or("").trim();
+
+    let dot_bin = "/usr/sbin/ax10-dot";
+    let has_dot = std::path::Path::new(dot_bin).exists();
+    let dot_started = if has_dot {
+        let (ups, sni, pin): (Vec<&str>, &str, &str) = match st.get("dns.mode") {
+            "quad9" => (vec!["9.9.9.9", "149.112.112.112"], "dns.quad9.net", ""),
+            "google" => (vec!["8.8.8.8", "8.8.4.4"], "dns.google", ""),
+            "custom" if !custom_ip.is_empty() && !custom_sni.is_empty() => {
+                (vec![custom_ip], custom_sni, custom_pin)
+            }
+            "isp" | "custom" => (Vec::new(), "", ""),
+            _ => (vec!["1.1.1.1", "1.0.0.1"], "cloudflare-dns.com", ""),
+        };
+        if !ups.is_empty() && !sni.is_empty() {
+            let mut args: Vec<String> = vec!["-l".into(), "127.0.0.1".into(), "-P".into(), "5353".into()];
+            for u in ups {
+                args.push("-s".into());
+                args.push(u.into());
+            }
+            args.push("-n".into());
+            args.push(sni.into());
+            if !pin.is_empty() {
+                args.push("-p".into());
+                args.push(pin.into());
+            }
+            Command::new(dot_bin).args(&args).spawn().is_ok()
+        } else {
+            false
+        }
+    } else {
+        false
     };
-    for s in up {
-        conf.push_str(&format!("server={s}\n"));
+
+    if dot_started {
+        conf.push_str("server=127.0.0.1#5353\n");
+    } else {
+        match st.get("dns.mode") {
+            "quad9" => { conf.push_str("server=9.9.9.9\nserver=149.112.112.112\n"); }
+            "google" => { conf.push_str("server=8.8.8.8\nserver=8.8.4.4\n"); }
+            "custom" if !custom_ip.is_empty() => { conf.push_str(&format!("server={custom_ip}\n")); }
+            "isp" => {
+                if let Ok(rc) = fs::read_to_string("/tmp/resolv.conf.auto") {
+                    for line in rc.lines() {
+                        if let Some(ip) = line.strip_prefix("nameserver").map(str::trim) {
+                            if !ip.is_empty() { conf.push_str(&format!("server={ip}\n")); }
+                        }
+                    }
+                }
+            }
+            _ => { conf.push_str("server=1.1.1.1\nserver=1.0.0.1\n"); }
+        }
     }
-    if st.get("lan.dhcp") == "1" || mode == "router" {
+    if st.get("dhcp.on") == "1" || mode == "router" {
         let (ip, _) = split_cidr(st.get("lan.ip"));
         if let Some((prefix, _)) = ip.rsplit_once('.') {
             conf.push_str(&format!("dhcp-range={prefix}.100,{prefix}.249,12h\n"));
             conf.push_str(&format!("dhcp-option=3,{ip}\ndhcp-option=6,{ip}\n"));
         }
-        // Static leases: lines of "mac,ip,name"
-        for line in st.get("lan.leases").lines() {
-            let t = line.trim();
-            if !t.is_empty() && !t.starts_with('#') {
-                conf.push_str(&format!("dhcp-host={t}\n"));
+        // Static leases: `host.N` formatted as "mac|ip|hostname"
+        for line in st.list_values("host") {
+            let p: Vec<&str> = line.split('|').collect();
+            if p.len() >= 3 && !p[0].is_empty() && !p[1].is_empty() {
+                conf.push_str(&format!("dhcp-host={},{},{}\n", p[0], p[1], p[2]));
             }
         }
         if st.get("lan.ipv6") == "1" {
             conf.push_str("enable-ra\ndhcp-range=::,constructor:br-lan,ra-stateless,12h\n");
         }
     }
-    if st.get("dns.adblock") == "1" {
+    if st.get("dns.block") == "1" {
         let mut bl = String::new();
-        for line in st.get("dns.black").lines() {
-            let d = line.trim();
-            if !d.is_empty() && !d.starts_with('#') {
+        for d in st.list_values("dns.deny") {
+            if is_domain(&d) {
                 bl.push_str(&format!("address=/{d}/0.0.0.0\n"));
             }
         }
-        let white: Vec<&str> = st.get("dns.white").lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+        let white: Vec<String> = st.list_values("dns.allow").into_iter().map(|s| s.to_ascii_lowercase()).collect();
         if let Ok(cached) = fs::read_to_string("/tmp/ax10_adblock.list") {
             for d in cached.lines() {
-                if !white.contains(&d) {
+                if !white.iter().any(|w| w == d) {
                     bl.push_str(&format!("address=/{d}/0.0.0.0\n"));
                 }
             }
@@ -383,13 +447,15 @@ pub fn apply_wireless(st: &Store) {
             let _ = run("wl", &["-i", iface, "country", country]);
         }
     }
-    // Map radio indices (wl0 = 5G or 2.4G depending on driver probe — inspect `wl revinfo` at runtime)
-    for (iface, pfx) in [("wl0", "wifi.5"), ("wl1", "wifi.2")] {
-        let on = st.get(&format!("{pfx}.on")) != "0";
-        let txpwr: i32 = st.get(&format!("{pfx}.txpwr")).parse().unwrap_or(100).clamp(10, 100);
+    // Map radio indices (wl0 = 5G, wl1 = 2.4G)
+    for (iface, on_key, tx_key) in [("wl0", "wifi.on5", "wifi.txp5"), ("wl1", "wifi.on2", "wifi.txp2")] {
+        let on = st.get(on_key) != "0";
+        let txpwr: i32 = st.get(tx_key).parse().unwrap_or(0);
         let _ = run("wl", &["-i", iface, if on { "up" } else { "down" }]);
         if on {
-            let _ = run("wl", &["-i", iface, "txpwr1", "-p", &txpwr.to_string()]);
+            if txpwr > 0 {
+                let _ = run("wl", &["-i", iface, "txpwr1", "-p", &txpwr.clamp(10, 100).to_string()]);
+            }
             // 802.11v WNM / 802.11k RRM
             let roam = st.get("wifi.roam") == "1";
             let _ = run("wl", &["-i", iface, "wnm", if roam { "1" } else { "0" }]);
@@ -397,11 +463,13 @@ pub fn apply_wireless(st: &Store) {
     }
     // Wireless Extender mode: configure wpa_supplicant STA profile
     if mode == "extender" {
-        let ssid = st.get("ext.ssid");
-        let key = st.get("ext.key");
+        let ssid_raw = st.get("ext.ssid");
+        let key_raw = st.get("ext.key");
         let sta_if = if st.get("ext.band") == "2" { "wl1.1" } else { "wl0.1" };
-        if !ssid.is_empty() {
-            let wpa_conf = if key.is_empty() {
+        if !ssid_raw.is_empty() {
+            let ssid = escape_quoted(ssid_raw);
+            let key = escape_quoted(key_raw);
+            let wpa_conf = if key_raw.is_empty() {
                 format!("network={{\n  ssid=\"{ssid}\"\n  key_mgmt=NONE\n}}\n")
             } else {
                 format!("network={{\n  ssid=\"{ssid}\"\n  psk=\"{key}\"\n  key_mgmt=WPA-PSK\n  pairwise=CCMP\n}}\n")
@@ -419,10 +487,13 @@ pub fn apply_wireless(st: &Store) {
     if !run_ok("which", &["nvram"]) {
         return;
     }
-    let _ = run("nvram", &["set", &format!("wl1_ssid={}", st.get("wifi.2.ssid"))]);
-    let _ = run("nvram", &["set", &format!("wl0_ssid={}", st.get("wifi.5.ssid"))]);
-    let _ = run("nvram", &["set", &format!("wl1_wpa_psk={}", st.get("wifi.2.key"))]);
-    let _ = run("nvram", &["set", &format!("wl0_wpa_psk={}", st.get("wifi.5.key"))]);
+    let ssid2 = st.get("wifi.ssid");
+    let ssid5 = if st.get("wifi.ssid5").is_empty() { ssid2 } else { st.get("wifi.ssid5") };
+    let key = st.get("wifi.key");
+    let _ = run("nvram", &["set", &format!("wl1_ssid={ssid2}")]);
+    let _ = run("nvram", &["set", &format!("wl0_ssid={ssid5}")]);
+    let _ = run("nvram", &["set", &format!("wl1_wpa_psk={key}")]);
+    let _ = run("nvram", &["set", &format!("wl0_wpa_psk={key}")]);
     let _ = run("nvram", &["commit"]);
 }
 
@@ -458,15 +529,30 @@ pub fn apply_wireguard(st: &Store) {
             .spawn();
         std::thread::sleep(std::time::Duration::from_millis(400));
     }
-    let addr = st.get("wg.addr");
-    if !addr.is_empty() {
-        let (ip, pfx) = split_cidr(addr);
-        let _ = run("ifconfig", &["wg0", ip, "netmask", &prefix_to_mask(pfx), "up"]);
+    let addr = if !st.get("wg.ip").is_empty() { st.get("wg.ip") } else { st.get("wg.addr") };
+    let (srv_ip, srv_pfx) = split_cidr(if addr.is_empty() { "10.9.0.1/24" } else { addr });
+    if !srv_ip.is_empty() {
+        let _ = run("ifconfig", &["wg0", srv_ip, "netmask", &prefix_to_mask(srv_pfx), "up"]);
     }
     let mut cfg = format!(
         "[Interface]\nPrivateKey = {}\nListenPort = {}\n\n",
         st.get("wg.priv"), st.get("wg.port")
     );
+    // Append structured UI-managed peers: `wg.peer.N` = "1|<name>|<pubkey>|<psk>|<host_octet>"
+    if let Some((net_prefix, _)) = srv_ip.rsplit_once('.') {
+        for rec in st.list_values("wg.peer") {
+            let p: Vec<&str> = rec.split('|').collect();
+            if p.len() >= 5 && p[0] == "1" && !p[2].is_empty() {
+                if let Ok(host) = p[4].parse::<u32>() {
+                    cfg.push_str(&format!("[Peer]\nPublicKey = {}\n", p[2]));
+                    if !p[3].is_empty() {
+                        cfg.push_str(&format!("PresharedKey = {}\n", p[3]));
+                    }
+                    cfg.push_str(&format!("AllowedIPs = {net_prefix}.{host}/32\n\n"));
+                }
+            }
+        }
+    }
     cfg.push_str(st.get("wg.peers"));
     let _ = fs::write("/tmp/wg0.conf", cfg);
     let _ = run("/usr/bin/wg", &["setconf", "wg0", "/tmp/wg0.conf"]);
@@ -484,7 +570,7 @@ pub fn apply_cron(st: &Store) {
 
 pub fn update_adblock(st: &Store) -> Result<usize, String> {
     let mut domains = std::collections::BTreeSet::new();
-    for url in st.get("dns.urls").lines() {
+    for url in st.list_values("dns.list") {
         let u = url.trim();
         if !u.starts_with("https://") && !u.starts_with("http://") {
             continue;

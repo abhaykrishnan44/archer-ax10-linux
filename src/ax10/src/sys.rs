@@ -116,12 +116,6 @@ pub fn meminfo_kb() -> (u64, u64) {
     (total, a)
 }
 
-#[allow(dead_code)]
-pub fn meminfo() -> (u64, u64) {
-    let (total, a) = meminfo_kb();
-    (total.saturating_sub(a) / 1024, total / 1024)
-}
-
 pub fn zram_stats() -> (u64, u64, u64, u64, u64, String) {
     let disk_b: u64 = fs::read_to_string("/sys/block/zram0/disksize")
         .ok()
@@ -255,11 +249,12 @@ pub fn run_ok(prog: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-pub fn pid_running(name: &str) -> bool {
-    run_ok("pidof", &[name])
+pub fn pid_of(name: &str) -> Option<u32> {
+    let out = run("pidof", &[name]);
+    out.split_whitespace().next()?.parse().ok()
 }
 
-pub fn procs_list() -> Vec<(u32, String, String)> {
+pub fn procs_list() -> Vec<(u32, String, String, u64, String)> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir("/proc") else { return out; };
     for e in rd.flatten() {
@@ -274,9 +269,21 @@ pub fn procs_list() -> Vec<(u32, String, String)> {
             .unwrap_or_default()
             .trim()
             .to_string();
-        if !name.is_empty() {
-            out.push((pid, name, if cmd.is_empty() { String::new() } else { cmd }));
+        if name.is_empty() {
+            continue;
         }
+        let mut rss_kb = 0u64;
+        let mut state = String::new();
+        if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    rss_kb = rest.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("State:") {
+                    state = rest.trim().to_string();
+                }
+            }
+        }
+        out.push((pid, name, cmd, rss_kb, state));
     }
     out.sort_by_key(|x| x.0);
     out
@@ -500,18 +507,6 @@ pub fn wl_radio_info(ifname: &str) -> Option<([u8; 6], u32, Vec<([u8; 6], i32)>)
     Some((bssid, ch, stas))
 }
 
-#[allow(dead_code)]
-pub fn apply_leds(st: &crate::store::Store) {
-    LedCtrl::new().apply(st);
-}
-
-#[allow(dead_code)]
-pub fn set_leds(on: bool) {
-    for n in ["power", "wl2.4g", "wl5g", "lan", "internet:blue", "internet:org", "wps"] {
-        write_led_raw(n, on && n != "internet:org" && n != "wps");
-    }
-}
-
 /// Validate a Broadcom bcmTag v7 firmware image for Archer AX10 v2 (TP6750_AX1500V1).
 pub fn verify_bcmtag_image(data: &[u8]) -> Result<String, String> {
     const TAG_LEN: usize = 256;
@@ -540,11 +535,9 @@ pub fn verify_bcmtag_image(data: &[u8]) -> Result<String, String> {
         return Err("image length mismatch".into());
     }
     let u32le = |off: usize| u32::from_le_bytes([tag[off], tag[off+1], tag[off+2], tag[off+3]]);
-    let mut hdr = tag[..0xEC].to_vec();
-    if brcm_crc32(&hdr) != u32le(0xEC) {
+    if brcm_crc32(&tag[..0xEC]) != u32le(0xEC) {
         return Err("header CRC32 mismatch".into());
     }
-    hdr.clear();
     let payload = &data[TAG_LEN..TAG_LEN + total_len];
     if brcm_crc32(payload) != u32le(0xD8) { return Err("image CRC32 mismatch".into()); }
     if brcm_crc32(&payload[..rlen]) != u32le(0xDC) { return Err("rootfs CRC32 mismatch".into()); }

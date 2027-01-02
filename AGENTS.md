@@ -36,13 +36,14 @@ Guidance for AI coding agents and human contributors continuing work on this rep
   - `net/ipv4/tcp_ipv4.c`: disable `BLOG_TCP4_LOCALPHY` (`blog_skip` when `skb->blog_p` is set) so local TCP RX never hits the `bcm_tcp_v4_recv` shortcut.
   - `net/ipv4/tcp_input.c`: bypass `tcp_try_coalesce` (`return false;`) to prevent multi-segment TCP RX payload corruption of `struct net_device` (`dev_hard_start_xmit+0xf0` / `__neigh_create`).
   - `drivers/char/random.c`: guard the `60s` `random_min_urandom_seed` check with `r->initialized &&` so `nonblocking_pool` initializes immediately during early boot when `seed_entropy()` feeds `RNDADDENTROPY`.
-- **Dropbear v2026.95 runtime layout:**
-  - Isolate musl runtime libraries (`libz.so.1`, `libutmps.so.0.1`, `libskarnet.so.2.16`) under `/usr/lib/musl` with `/etc/ld-musl-armhf.path` so glibc's `/usr/lib/libz.so.1` is untouched.
+- **Dropbear v2026.95 & `ax10-dot` runtime layout:**
+  - Isolate musl runtime libraries (`libz.so.1`, `libutmps.so.0.1`, `libskarnet.so.2.16`, `libmbedtls.so.21`, `libmbedx509.so.7`, `libmbedcrypto.so.16`) under `/usr/lib/musl` with `/etc/ld-musl-armhf.path` so glibc's `/usr/lib/libz.so.1` and `/usr/lib/libcrypto.so.1.0.0` are untouched.
   - Keep `/` and `/root` at `0755`, mount a `0700` `tmpfs` at `/run` (`chmod 700 /run`), symlink `/etc/dropbear -> /run`, and pass `-D /run` (Dropbear v2026.95 rejects `/tmp/dropbear` because `/tmp` is `01777`).
-  - Persist the ED25519 host key as `ssh.hostkey` (hex) in `icons`, hidden from `/api/config` and blocked in `/api/set`.
+  - Persist the ED25519 host key as `ssh.hostkey` (hex) in `icons`, hidden from `/api/config` and blocked in `/api/set` and `restore`.
 
 ## Repository Layout
 - `src/ax10/` — pure-Rust (`std`-only, zero external crates) static ARMv7 musl daemon & HTTP API server (`main.rs`, `store.rs`, `apply.rs`, `sys.rs`, `usteer.rs`, `crypto.rs`, `json.rs`).
+- `src/dot/` — tiny `ax10-dot` DNS-over-TLS (`RFC 7858`) proxy (`mbedtls 3.6.8`, TLS 1.2/1.3, SNI + CA bundle or 64-hex SPKI pin).
 - `src/www/` — Git submodule pointing to [`archer-router-ui`](https://github.com/abhaykrishnan44/archer-router-ui) (shared with `archer-c64-linux`).
   - Keep UI changes **device-aware** via `/api/hello` metadata (`max_slots`, `fw_max`, `feat`, `led_title`, `led_map`, `zram_cfg`) so C64 defaults are never broken.
 - `tools/bcmtag.py` — Broadcom `bcmTag` v7 extractor, packer, and 5-CRC32 verifier.

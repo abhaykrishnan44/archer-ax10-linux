@@ -1,4 +1,5 @@
-//! Pure-Rust SHA-256, salted password hashing, and Broadcom CRC32 (zero external crates).
+//! Pure-Rust SHA-256, HMAC-SHA256, salted password hashing, authenticated backup
+//! encryption (SHA-256-CTR + HMAC-SHA256), and Broadcom CRC32 (zero external crates).
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -56,6 +57,24 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k_pad = [0u8; 64];
+    if key.len() > 64 {
+        let kh = sha256(key);
+        k_pad[..32].copy_from_slice(&kh);
+    } else {
+        k_pad[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    for b in k_pad { inner.push(b ^ 0x36); }
+    inner.extend_from_slice(msg);
+    let ih = sha256(&inner);
+    let mut outer = [0u8; 96];
+    for (i, b) in k_pad.iter().enumerate() { outer[i] = b ^ 0x5c; }
+    outer[64..].copy_from_slice(&ih);
+    sha256(&outer)
+}
+
 pub fn hex(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len() * 2);
     for x in b {
@@ -100,11 +119,83 @@ pub fn hash_password(pw: &str, salt_hex: &str) -> String {
     hex(&h)
 }
 
-pub fn ct_eq(a: &str, b: &str) -> bool {
+fn derive_backup_keys(pw: &str, salt: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let mut h = hmac_sha256(pw.as_bytes(), salt);
+    for i in 0..4096u32 {
+        let mut msg = [0u8; 36];
+        msg[..32].copy_from_slice(&h);
+        msg[32..].copy_from_slice(&i.to_be_bytes());
+        h = hmac_sha256(pw.as_bytes(), &msg);
+    }
+    let enc_key = hmac_sha256(&h, b"ax10-enc");
+    let mac_key = hmac_sha256(&h, b"ax10-mac");
+    (enc_key, mac_key)
+}
+
+fn ctr_xor(key: &[u8; 32], nonce: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for (blk_idx, chunk) in data.chunks(32).enumerate() {
+        let mut msg = Vec::with_capacity(nonce.len() + 4);
+        msg.extend_from_slice(nonce);
+        msg.extend_from_slice(&(blk_idx as u32).to_be_bytes());
+        let ks = hmac_sha256(key, &msg);
+        for (i, b) in chunk.iter().enumerate() {
+            out.push(b ^ ks[i]);
+        }
+    }
+    out
+}
+
+/// Encrypt and authenticate a config backup (Encrypt-then-MAC: SHA-256-CTR + HMAC-SHA256).
+pub fn encrypt_backup(plaintext: &str, pw: &str) -> String {
+    let salt = rand_bytes(16);
+    let nonce = rand_bytes(16);
+    let (enc_key, mac_key) = derive_backup_keys(pw, &salt);
+    let ct = ctr_xor(&enc_key, &nonce, plaintext.as_bytes());
+    let mut mac_in = Vec::with_capacity(salt.len() + nonce.len() + ct.len());
+    mac_in.extend_from_slice(&salt);
+    mac_in.extend_from_slice(&nonce);
+    mac_in.extend_from_slice(&ct);
+    let tag = hmac_sha256(&mac_key, &mac_in);
+    format!("AX10ENC1:{}:{}:{}:{}\n", hex(&salt), hex(&nonce), hex(&ct), hex(&tag))
+}
+
+/// Verify HMAC and decrypt an `AX10ENC1` backup.
+pub fn decrypt_backup(blob: &str, pw: &str) -> Result<String, String> {
+    let rest = blob.trim().strip_prefix("AX10ENC1:").ok_or("invalid backup format")?;
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() != 4 {
+        return Err("malformed backup header".into());
+    }
+    let salt = unhex(parts[0]).ok_or("bad backup salt")?;
+    let nonce = unhex(parts[1]).ok_or("bad backup nonce")?;
+    let ct = unhex(parts[2]).ok_or("bad backup ciphertext")?;
+    let want_tag = unhex(parts[3]).ok_or("bad backup tag")?;
+    if salt.len() != 16 || nonce.len() != 16 || want_tag.len() != 32 {
+        return Err("invalid backup field length".into());
+    }
+    let (enc_key, mac_key) = derive_backup_keys(pw, &salt);
+    let mut mac_in = Vec::with_capacity(salt.len() + nonce.len() + ct.len());
+    mac_in.extend_from_slice(&salt);
+    mac_in.extend_from_slice(&nonce);
+    mac_in.extend_from_slice(&ct);
+    let got_tag = hmac_sha256(&mac_key, &mac_in);
+    if !ct_eq_bytes(&got_tag, &want_tag) {
+        return Err("wrong backup password or corrupted file".into());
+    }
+    let pt = ctr_xor(&enc_key, &nonce, &ct);
+    String::from_utf8(pt).map_err(|_| "decrypted backup is not valid UTF-8".into())
+}
+
+pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() { return false; }
     let mut d = 0u8;
-    for (x, y) in a.bytes().zip(b.bytes()) { d |= x ^ y; }
+    for (x, y) in a.iter().zip(b.iter()) { d |= x ^ y; }
     d == 0
+}
+
+pub fn ct_eq(a: &str, b: &str) -> bool {
+    ct_eq_bytes(a.as_bytes(), b.as_bytes())
 }
 
 /// Broadcom CRC32 (IEEE CRC32 without final XOR).
@@ -117,4 +208,25 @@ pub fn brcm_crc32(data: &[u8]) -> u32 {
         }
     }
     crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_encrypt_decrypt_and_reject() {
+        let pt = "AX10CFG1\nsys.name=ax10\ncron.jobs=0 4 * * *\\nreboot\n";
+        let enc = encrypt_backup(pt, "correct-horse-battery");
+        assert!(enc.starts_with("AX10ENC1:"));
+        assert!(!enc.contains("ax10"));
+        assert_eq!(decrypt_backup(&enc, "correct-horse-battery").unwrap(), pt);
+        assert!(decrypt_backup(&enc, "wrong-password").is_err());
+        let mut tampered = enc.clone();
+        let last = tampered.pop().unwrap(); // newline
+        let ch = tampered.pop().unwrap();
+        tampered.push(if ch == '0' { '1' } else { '0' });
+        tampered.push(last);
+        assert!(decrypt_backup(&tampered, "correct-horse-battery").is_err());
+    }
 }

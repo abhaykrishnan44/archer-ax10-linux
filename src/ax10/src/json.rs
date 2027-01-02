@@ -24,14 +24,13 @@ pub fn quote(o: &mut String, s: &str) {
     }
     o.push('"')
 }
-/// Builder for one object or array level.
+#[cfg(test)]
+/// Builder for one object or array level (test helper).
 pub struct Obj(pub String, char);
+#[cfg(test)]
 impl Obj {
     pub fn new() -> Obj {
         Obj("{".into(), '}')
-    }
-    pub fn arr() -> Obj {
-        Obj("[".into(), ']')
     }
     fn sep(&mut self) {
         if self.0.len() > 1 {
@@ -42,29 +41,6 @@ impl Obj {
         self.sep();
         quote(&mut self.0, k);
         self.0.push(':');
-        quote(&mut self.0, v);
-        self
-    }
-    pub fn n(&mut self, k: &str, v: u64) -> &mut Obj {
-        self.raw(k, &v.to_string())
-    }
-    pub fn b(&mut self, k: &str, v: bool) -> &mut Obj {
-        self.raw(k, if v { "true" } else { "false" })
-    }
-    pub fn raw(&mut self, k: &str, v: &str) -> &mut Obj {
-        self.sep();
-        quote(&mut self.0, k);
-        self.0.push(':');
-        self.0.push_str(v);
-        self
-    }
-    pub fn item(&mut self, v: &str) -> &mut Obj {
-        self.sep();
-        self.0.push_str(v);
-        self
-    }
-    pub fn str(&mut self, v: &str) -> &mut Obj {
-        self.sep();
         quote(&mut self.0, v);
         self
     }

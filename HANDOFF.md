@@ -1,6 +1,6 @@
 # HANDOFF.md — Project State & Next Steps
 
-Last updated: `0.22-ax10` (`main`).
+Last updated: `0.23-ax10` (`main`).
 
 ## Hardware Target
 - **Device:** TP-Link Archer AX10 v2.0 / v2.8 (Broadcom **BCM6750 / BCM63178**, board ID `TP6750_AX1500V1`)
@@ -32,7 +32,7 @@ Last updated: `0.22-ax10` (`main`).
 | SSH & host key | **Live & persistent** | Native ED25519 key login (`ssh root@192.168.0.1`), `ssh.key.*` support, `/run` (`0700` tmpfs), ED25519 host key persisted in `icons` (`ssh.hostkey`), `StrictHostKeyChecking=yes` verified across reboot |
 | SSH flashing | **Live & verified** | `nvrammanager -w /tmp/fw_upgrade.bin -p os-image && reboot` (~`14s` write, zero UART/power-cycle needed) |
 | Web UI (`archer-router-ui`) | **Synced** | Device-aware `led_title`/`led_map`, `zram_cfg`, `fw_max` (`14.75 MiB`), `max_slots` (`4`), `extender`, `led.act_inv` toggle (LED mapping card removed) |
-| Flash headroom (`0.22-ax10`) | **`2.22 MB` free** | `13,134,232 B` (`12.53 MB`) / `15,466,496 B` (`14.75 MB`) max |
+| Flash headroom (`0.23-ax10`) | **`1.83 MB` free** | `13,543,832 B` (`12.92 MB`) / `15,466,496 B` (`14.75 MB`) max |
 
 ## Firmware Progression
 - `0.1–0.4`: Stock `1.3.12` kernel + custom Rust userspace (`wireguard-go`), Ethernet MAC/ARL fixes, live web UI at `192.168.0.1`.
@@ -46,6 +46,7 @@ Last updated: `0.22-ax10` (`main`).
 - `0.14–0.15`: Diagnosed and fixed 100%-reproducible multi-segment TCP / SSH kernel Oops (`dev_hard_start_xmit+0xf0` / `__neigh_create` overwriting `struct net_device` with packet payload): disabled `BLOG_TCP4_LOCALPHY` in `net/ipv4/tcp_ipv4.c` and bypassed `tcp_try_coalesce` in `net/ipv4/tcp_input.c` (verified `25/25` back-to-back `TCP_NODELAY` POSTs + `5/5` `urllib` POSTs, `0` panics).
 - `0.16–0.21`: Replaced stock `dropbear_2019.78` (reset after `KEX_ECDH_INIT`) with modern musl **`Dropbear v2026.95`** (isolated libs in `/usr/lib/musl`, `/etc/ld-musl-armhf.path`); fixed Linux `4.1.52` `getrandom(2)` boot hang (`random.c:967` `r->initialized &&` + `seed_entropy()` `RNDADDENTROPY` + 64-byte `/dev/urandom` pull + `apply_network()` before `apply_ssh()`); loaded `ssh.key.*` (plus legacy `ssh.keys`); moved Dropbear to a dedicated `0700` `tmpfs` at `/run` (under `0755` `/`) with `-D /run` and `/etc/dropbear -> /run` so parent-directory checks pass.
 - `0.22`: Persisted Dropbear's 83-byte ED25519 host key hex-encoded in `icons` (`ssh.hostkey`, hidden from `/api/config`, protected in `/api/set`). **First full SSH flash** (`14s` write via `nvrammanager`), verified `StrictHostKeyChecking=yes` across reboot (`2.22 MB` free).
+- `0.23`: Full code audit & hardening: synced `build.sh` with `build_22.sh`, added Encrypt-then-MAC (`AX10ENC1`: SHA-256-CTR + HMAC-SHA256) backup/restore, password-gated `flash`/`factory`, session revocation on `passwd`, validated `kill` args, escaped `pppd`/`wpa_supplicant` configs, unified canonical `archer-router-ui` config keys with automatic legacy migration, fixed all UI JSON response shapes (`upload`, `svcs`, `procs`, `dnsblocked`, `usteer.ssid`, `log`, `profiles`), implemented `wgpeer` endpoint + live `wg show` handshake stats, and added **`ax10-dot`** DoT proxy (`mbedtls 3.6.8`, `13.2 KB` binary + `408 KB` XZ incl. Mozilla CA bundle). `5/5` tests pass, `0` warnings; SSH-flashed & verified (`1.83 MB` free, `97 MB` free RAM).
 
 ## Key Pitfalls Already Solved (Do Not Re-debug)
 1. **Stock `1.3.12` vs GPL `+4`-byte struct drift:** Retail `1.3.12` shifts `sk_buff->head` (`0x164` vs `0x160`) and `net_device->dev_addr` (`0x258` vs `0x254`). Mixing any stock `1.3.12` `.ko` (including `/lib/modules/iplatform/sit.ko`) with the GPL kernel causes an instant oops.

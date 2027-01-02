@@ -9,11 +9,11 @@ fn main() {
     for name in ["app.js", "app.css"] {
         let src = format!("../www/{name}");
         let dst = format!("{out}/{name}.gz");
-        let data = Command::new("gzip")
+        let out_res = Command::new("gzip")
             .args(["-9nc", &src])
             .output()
-            .expect("gzip failed")
-            .stdout;
-        std::fs::write(&dst, data).expect("write gz");
+            .expect("gzip failed");
+        assert!(out_res.status.success(), "gzip failed for {src}: {}", String::from_utf8_lossy(&out_res.stderr));
+        std::fs::write(&dst, out_res.stdout).expect("write gz");
     }
 }

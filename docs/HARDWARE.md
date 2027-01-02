@@ -7,7 +7,7 @@
 - **Flash:** `16 MB` Winbond SPI-NOR (`ID_W25X128`, JEDEC `ef 40 18`, `64 KB` sectors)
 - **Kernel / SDK:** Linux `4.1.52`, Broadcom SDK `5.02L.07test9`, `CFE 1.0.38-163.243` (built `2025-08-28`)
 - **Wi-Fi 6 PCIe:** `14e4:f6ca` (`wl0`, BCM63178) + `14e4:a8db` (`wl1`, BCM43227), driver `17.10.121.37`
-- **Switch:** 5× Gigabit PHY (`eth0` WAN, `eth4`..`eth1` LAN1..LAN4)
+- **Switch:** 5× Gigabit PHY (`eth0` WAN, `eth1`..`eth4` LAN1..LAN4, with `eth1` closest to WAN)
 - **Notable kernel flags:** `CONFIG_TUN=y` (built-in), `CONFIG_IPV6=y`, `CONFIG_SQUASHFS=y` (XZ, `1 MB` block), `iptables` (no `nf_tables`), no `OVERLAY_FS` / `ZRAM`
 
 ## UART Header (`J4`)

@@ -5,10 +5,10 @@ mod store;
 mod sys;
 mod usteer;
 
-use crypto::{ct_eq, hash_password, hex, rand_bytes};
+use crypto::{ct_eq, decrypt_backup, encrypt_backup, hash_password, hex, rand_bytes};
 use json::flat;
 use store::Store;
-use sys::{conntrack_count, iface_mac, loadavg, meminfo_kb, net_bytes, pid_running, ports_info, procs_list, run, send_wol, uptime_secs, verify_bcmtag_image, wl_radio_info, zram_kb, zram_stats, LedCtrl, Stats};
+use sys::{conntrack_count, iface_mac, loadavg, meminfo_kb, net_bytes, pid_of, ports_info, procs_list, run, send_wol, uptime_secs, verify_bcmtag_image, wl_radio_info, zram_kb, zram_stats, LedCtrl, Stats};
 use usteer::{build_nr_hex, freq_mhz, mac_colon, op_class, LocalNode, Usteer};
 
 use std::collections::{BTreeMap, VecDeque};
@@ -23,10 +23,99 @@ const INDEX_HTML: &[u8] = include_bytes!("../../www/index.html");
 const APP_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"));
 const APP_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.css.gz"));
 const ICON_SVG: &[u8] = include_bytes!("../../www/icon.svg");
-const VERSION: &str = "0.22-ax10";
+const VERSION: &str = "0.23-ax10";
 
 fn wg_running() -> bool {
-    std::path::Path::new("/sys/class/net/wg0").exists() || pid_running("wireguard-go")
+    if std::path::Path::new("/sys/class/net/wg0").exists() {
+        return true;
+    }
+    std::path::Path::new("/usr/bin/wireguard-go").exists() && pid_of("wireguard-go").is_some()
+}
+
+fn epoch_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn wg_status_json() -> String {
+    if !wg_running() {
+        return "null".into();
+    }
+    let out = run("/usr/bin/wg", &["show", "wg0", "dump"]);
+    let now = epoch_now();
+    let mut items = Vec::new();
+    for line in out.lines().skip(1) {
+        let p: Vec<&str> = line.split('\t').collect();
+        if p.len() >= 7 {
+            let key = p[0];
+            let hs: u64 = p[4].parse().unwrap_or(0);
+            let rx: u64 = p[5].parse().unwrap_or(0);
+            let tx: u64 = p[6].parse().unwrap_or(0);
+            let ago = if hs > 0 && now >= hs { now - hs } else { 0 };
+            items.push(format!(
+                "{{\"key\":{},\"ago\":{ago},\"rx\":{rx},\"tx\":{tx}}}",
+                q(key)
+            ));
+        }
+    }
+    format!("[{}]", items.join(","))
+}
+
+fn wg_genkeypair() -> (String, String) {
+    let privk = run("/usr/bin/wg", &["genkey"]).trim().to_string();
+    let pubk = std::process::Command::new("/usr/bin/wg")
+        .arg("pubkey")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .ok()
+        .and_then(|mut c| {
+            if let Some(mut si) = c.stdin.take() {
+                let _ = si.write_all(privk.as_bytes());
+            }
+            c.wait_with_output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        })
+        .unwrap_or_default();
+    (privk, pubk)
+}
+
+fn ipv4_net_cidr(ip: &str, pfx: u32) -> String {
+    let octs: Vec<u32> = ip.split('.').filter_map(|s| s.parse().ok()).collect();
+    if octs.len() != 4 {
+        return format!("{ip}/{pfx}");
+    }
+    let addr = (octs[0] << 24) | (octs[1] << 16) | (octs[2] << 8) | octs[3];
+    let mask = if pfx == 0 { 0 } else { !0u32 << (32 - pfx.min(32)) };
+    let net = addr & mask;
+    format!(
+        "{}.{}.{}.{}/{pfx}",
+        (net >> 24) & 255,
+        (net >> 16) & 255,
+        (net >> 8) & 255,
+        net & 255
+    )
+}
+
+fn dns_log_counts() -> (u64, u64) {
+    let Ok(lg) = fs::read_to_string("/tmp/dnsmasq.log") else { return (0, 0); };
+    let mut total = 0u64;
+    let mut blocked = 0u64;
+    for line in lg.lines() {
+        if line.contains(" query[") {
+            total += 1;
+        } else if line.contains("config ") && line.contains(" is 0.0.0.0") {
+            blocked += 1;
+        }
+    }
+    (total, blocked)
+}
+
+fn cron_count(st: &Store) -> usize {
+    st.list_values("cron").len() + st.get("cron.jobs").lines().filter(|l| !l.trim().is_empty()).count()
 }
 
 struct App {
@@ -38,6 +127,8 @@ struct App {
     logs: VecDeque<String>,
     pending_fw: Option<Vec<u8>>,
     adblock_count: usize,
+    dns_total: u64,
+    dns_blocked: u64,
     last_adblock: Option<Instant>,
     last_ddns: Option<Instant>,
 }
@@ -47,8 +138,22 @@ impl App {
         if self.logs.len() >= 200 {
             self.logs.pop_front();
         }
-        let up = uptime_secs() as u64;
-        self.logs.push_back(format!("[{up}s] {msg}"));
+        // Match archer-router-ui format: positive Unix epoch if synced, else -(uptime + 1)
+        let now = epoch_now();
+        let ts: i64 = if now > 1_700_000_000 {
+            now as i64
+        } else {
+            -((uptime_secs() as i64) + 1)
+        };
+        self.logs.push_back(format!("{ts} {msg}"));
+    }
+
+    fn save_and_log(&mut self, ctx: &str) -> Result<(), String> {
+        let res = self.store.save();
+        if let Err(ref e) = res {
+            self.log(&format!("{ctx} save error: {e}"));
+        }
+        res
     }
 
     fn check_session(&mut self, tok: &str) -> bool {
@@ -59,6 +164,12 @@ impl App {
         } else {
             false
         }
+    }
+
+    fn verify_admin_pw(&self, pw: &str) -> bool {
+        let salt = self.store.get("admin.salt");
+        let want = self.store.get("admin.hash");
+        !want.is_empty() && !pw.is_empty() && ct_eq(&hash_password(pw, salt), want)
     }
 
     fn config_json(&self) -> String {
@@ -104,11 +215,10 @@ impl App {
 
         let lan_ip = self.store.get("lan.ip").split('/').next().unwrap_or("");
         let wan_ip = if ap_mode { lan_ip } else { "" };
-        let wan_gw = self.store.get(if ap_mode { "lan.gw" } else { "wan.gw" });
+        let wan_gw = self.store.get(if ap_mode { "ap.gw" } else { "wan.gw" });
         let wan_proto = self.store.get(if ap_mode { "ap.proto" } else { "wan.proto" });
-        let dns_list: Vec<String> = self
-            .store
-            .get("lan.dns")
+        let dns_raw = if ap_mode { self.store.get("ap.dns") } else { self.store.get("lan.dns") };
+        let dns_list: Vec<String> = dns_raw
             .split_whitespace()
             .filter(|s| !s.is_empty())
             .map(q)
@@ -139,8 +249,8 @@ impl App {
         for (i, p) in self.usteer.peers.iter().enumerate() {
             if i > 0 { peers_j.push(','); }
             peers_j.push_str(&format!(
-                "{{\"name\":{},\"bssid\":{},\"chan\":{},\"assoc\":{},\"load\":{},\"freq\":{},\"age\":{}}}",
-                q(&p.name), q(&mac_colon(&p.bssid)), p.channel, p.n_assoc, p.load, p.freq, p.seen.elapsed().as_secs()
+                "{{\"name\":{},\"ssid\":{},\"bssid\":{},\"chan\":{},\"assoc\":{},\"load\":{},\"freq\":{},\"age\":{}}}",
+                q(&p.name), q(&p.ssid), q(&mac_colon(&p.bssid)), p.channel, p.n_assoc, p.load, p.freq, p.seen.elapsed().as_secs()
             ));
         }
         peers_j.push(']');
@@ -157,34 +267,33 @@ impl App {
         } else {
             "null".into()
         };
-        let wg_j = if wg_running() { "[]" } else { "null" };
-        let cron_n = self.store.get("cron.jobs").lines().filter(|l| !l.trim().is_empty()).count();
-        let epoch = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let wg_j = wg_status_json();
+        let cron_n = cron_count(&self.store);
+        let epoch = epoch_now();
         let synced = epoch > 1_700_000_000;
-        let dns_tls = matches!(self.store.get("dns.mode"), "quad9" | "cloudflare" | "google" | "custom");
+        let dns_tls = pid_of("ax10-dot").is_some();
         let dns_j = format!(
-            "{{\"tls\":{},\"total\":0,\"blocked\":0,\"names\":{}}}",
+            "{{\"tls\":{},\"total\":{},\"blocked\":{},\"names\":{}}}",
             if dns_tls { "true" } else { "false" },
+            self.dns_total,
+            self.dns_blocked,
             self.adblock_count,
         );
         let ddns_ok = self.last_ddns.is_some();
 
         format!(
             concat!(
-                "{{\"version\":{},\"mode\":{},\"offload\":false,\"dns_ok\":{},",
+                "{{\"version\":{},\"mode\":{},\"max_slots\":4,\"extender\":true,\"offload\":false,\"dns_ok\":{},",
                 "\"uptime\":{},\"time\":{},\"synced\":{},\"crashed\":false,\"proven\":true,",
                 "\"online\":{},\"saved\":{},\"firewall\":true,\"load\":{},\"wifi\":\"\",",
                 "\"wan\":{},\"ports\":{},\"cpu\":{},\"cpu_hist\":[{}],\"rate_hist\":[{}],",
                 "\"mem\":{},\"free\":{},\"zram\":{},\"conns\":{},",
-                "\"dns\":{},\"ddns\":{{\"ok\":{}}},\"cron_n\":{},",
+                "\"dns\":{},\"ddns\":{{\"ok\":{},\"ran\":{}}},\"cron_n\":{},",
                 "\"usteer\":{},\"radios\":{},\"wg\":{},\"vpn\":[],\"mgmt\":[]}}"
             ),
             q(VERSION),
             q(self.store.get("sys.mode")),
-            if self.adblock_count > 0 { "true" } else { "false" },
+            if self.store.get("dns.block") == "1" && self.adblock_count > 0 { "true" } else { "false" },
             uptime_secs() as u64,
             epoch,
             if synced { "true" } else { "false" },
@@ -202,6 +311,7 @@ impl App {
             conntrack_count(),
             dns_j,
             if ddns_ok { "true" } else { "false" },
+            if ddns_ok { "true" } else { "false" },
             cron_n,
             peers_j,
             radios_j,
@@ -214,9 +324,27 @@ impl App {
         for slot in 0..4 {
             if slot > 0 { s.push(','); }
             let name = self.store.get(&format!("prof.{slot}.name"));
-            let has = !self.store.get(&format!("prof.{slot}.data")).is_empty();
-            if has {
-                s.push_str(&format!("{{\"slot\":{slot},\"name\":{}}}", q(name)));
+            let data = self.store.get(&format!("prof.{slot}.data"));
+            if !data.is_empty() {
+                let mut mode = "";
+                let mut ssid = "";
+                let mut country = "";
+                let mut roam = "";
+                for line in data.lines() {
+                    if let Some((k, v)) = line.split_once('=') {
+                        match k {
+                            "sys.mode" => mode = v,
+                            "wifi.ssid" => ssid = v,
+                            "wifi.country" => country = v,
+                            "wifi.roam" => roam = v,
+                            _ => {}
+                        }
+                    }
+                }
+                s.push_str(&format!(
+                    "{{\"slot\":{slot},\"name\":{},\"mode\":{},\"ssid\":{},\"country\":{},\"roam\":{}}}",
+                    q(name), q(mode), q(ssid), q(country), q(roam)
+                ));
             } else {
                 s.push_str("null");
             }
@@ -256,8 +384,8 @@ impl App {
                 };
                 let user = g(&map, "user");
                 let pw = g(&map, "password");
-                if pw.len() < 8 {
-                    return (400, "-".into(), "{\"error\":\"password must be >= 8 chars\"}".into());
+                if pw.len() < 10 {
+                    return (400, "-".into(), "{\"error\":\"password must be >= 10 chars\"}".into());
                 }
                 let salt = hex(&rand_bytes(16));
                 let hash = hash_password(&pw, &salt);
@@ -265,23 +393,25 @@ impl App {
                 self.store.set("admin.salt", &salt);
                 self.store.set("admin.hash", &hash);
                 for (k, sv) in &map {
-                    if matches!(k.as_str(), "ssid" | "key" | "sys.mode" | "lan.ip" | "lan.gw" | "lan.dns") {
-                        if k == "ssid" {
-                            self.store.set("wifi.2.ssid", sv);
-                            self.store.set("wifi.5.ssid", &format!("{sv}_5G"));
-                        } else if k == "key" {
-                            self.store.set("wifi.2.key", sv);
-                            self.store.set("wifi.5.key", sv);
-                        } else {
+                    match k.as_str() {
+                        "ssid" => {
+                            self.store.set("wifi.ssid", sv);
+                            self.store.set("wifi.ssid5", &format!("{sv}_5G"));
+                        }
+                        "key" => self.store.set("wifi.key", sv),
+                        "sys.mode" | "lan.ip" | "lan.gw" | "lan.dns"
+                        | "wan.proto" | "wan.user" | "wan.pass"
+                        | "wan.ip" | "wan.gw" | "wan.dns1" | "wan.dns2" => {
                             self.store.set(k, sv);
                         }
+                        _ => {}
                     }
                 }
-                let _ = self.store.save();
                 self.log("First-run setup completed");
-                let st = self.store.save();
-                let _ = st;
+                let _ = self.save_and_log("setup");
                 apply::apply_all(&self.store);
+                self.leds.invalidate();
+                self.leds.apply(&self.store);
                 let new_tok = hex(&rand_bytes(16));
                 self.sessions.insert(new_tok.clone(), Instant::now());
                 return (200, new_tok, "{\"ok\":true}".into());
@@ -293,9 +423,7 @@ impl App {
                 };
                 let u = g(&map, "user");
                 let pw = g(&map, "password");
-                let salt = self.store.get("admin.salt").to_string();
-                let want = self.store.get("admin.hash").to_string();
-                if u == self.store.get("admin.user") && !want.is_empty() && ct_eq(&hash_password(&pw, &salt), &want) {
+                if u == self.store.get("admin.user") && self.verify_admin_pw(&pw) {
                     let new_tok = hex(&rand_bytes(16));
                     self.sessions.insert(new_tok.clone(), Instant::now());
                     self.log("Web login ok");
@@ -329,11 +457,11 @@ impl App {
                     }
                     self.store.set(k, sv);
                 }
-                self.leds.invalidate();
-                self.leds.apply(&self.store);
-                let res = self.store.save();
+                let res = self.save_and_log("set");
                 self.log("Config saved & applied");
                 apply::apply_all(&self.store);
+                self.leds.invalidate();
+                self.leds.apply(&self.store);
                 match res {
                     Ok(()) => (200, "-".into(), "{\"ok\":true}".into()),
                     Err(e) => (200, "-".into(), format!("{{\"ok\":true,\"warn\":{}}}", q(&e))),
@@ -346,21 +474,26 @@ impl App {
                 let old = g(&map, "old");
                 let npw = g(&map, "password");
                 let nu = g(&map, "user");
-                let salt = self.store.get("admin.salt").to_string();
-                let want = self.store.get("admin.hash").to_string();
-                if !ct_eq(&hash_password(&old, &salt), &want) {
+                if !self.verify_admin_pw(&old) {
                     return (403, "-".into(), "{\"error\":\"current password wrong\"}".into());
                 }
-                if npw.len() < 8 {
-                    return (400, "-".into(), "{\"error\":\"minimum 8 characters\"}".into());
+                if npw.len() < 10 {
+                    return (400, "-".into(), "{\"error\":\"minimum 10 characters\"}".into());
                 }
                 let ns = hex(&rand_bytes(16));
                 self.store.set("admin.salt", &ns);
                 self.store.set("admin.hash", &hash_password(&npw, &ns));
                 if !nu.is_empty() { self.store.set("admin.user", &nu); }
-                let _ = self.store.save();
+                let res = self.save_and_log("passwd");
+                // Invalidate all existing sessions and issue a fresh token for this caller
+                self.sessions.clear();
+                let new_tok = hex(&rand_bytes(16));
+                self.sessions.insert(new_tok.clone(), Instant::now());
                 self.log("Admin credentials updated");
-                (200, "-".into(), "{\"ok\":true}".into())
+                match res {
+                    Ok(()) => (200, new_tok, "{\"ok\":true}".into()),
+                    Err(e) => (500, new_tok, format!("{{\"error\":{}}}", q(&e))),
+                }
             }
             "profiles" => (200, "-".into(), self.profiles_json()),
             "profsave" => {
@@ -380,6 +513,8 @@ impl App {
                     Ok(()) => {
                         self.log(&format!("Applied profile slot {}", slot + 1));
                         apply::apply_all(&self.store);
+                        self.leds.invalidate();
+                        self.leds.apply(&self.store);
                         (200, "-".into(), "{\"ok\":true}".into())
                     }
                     Err(e) => (400, "-".into(), format!("{{\"error\":{}}}", q(&e))),
@@ -417,43 +552,65 @@ impl App {
             }
             "diag" => {
                 let txt = format!(
-                    "AX10 {VERSION}\nuptime: {}\n{}\n\n{}\n",
+                    "AX10 {VERSION}\nuptime: {}\n{}\n\n{}\n\n{}\n",
                     uptime_secs() as u64,
                     run("ifconfig", &[]),
                     run("wl", &["-i", "wl0", "status"]),
+                    run("wl", &["-i", "wl1", "status"]),
                 );
                 (200, "-".into(), format!("{{\"text\":{}}}", q(&txt)))
             }
             "procs" => {
+                let total_kb = meminfo_kb().0.max(1);
                 let mut out = String::from("[");
-                for (i, (pid, name, cmd)) in procs_list().iter().enumerate() {
+                for (i, (pid, _name, cmd, rss_kb, state)) in procs_list().iter().enumerate() {
                     if i > 0 { out.push(','); }
-                    out.push_str(&format!("{{\"pid\":{pid},\"name\":{},\"cmd\":{}}}", q(name), q(cmd)));
+                    let pct = ((*rss_kb as f64) * 100.0 / (total_kb as f64)) as u32;
+                    let label = if cmd.is_empty() { _name } else { cmd };
+                    out.push_str(&format!(
+                        "{{\"pid\":{pid},\"name\":{},\"cmd\":{},\"rss\":{rss_kb},\"mem_pct\":{pct},\"state\":{}}}",
+                        q(_name), q(label), q(state)
+                    ));
                 }
                 out.push(']');
                 (200, "-".into(), out)
             }
             "kill" => {
                 let Ok(map) = parse_obj(&text) else { return (400, "-".into(), "{\"error\":\"bad json\"}".into()); };
-                let pid = g(&map, "pid");
-                let sig = g(&map, "sig");
-                let _ = run("kill", &[&format!("-{sig}"), &pid]);
+                let pid_s = g(&map, "pid");
+                let sig_s = g(&map, "sig");
+                let Ok(pid) = pid_s.parse::<u32>() else {
+                    return (400, "-".into(), "{\"error\":\"invalid pid\"}".into());
+                };
+                if pid <= 1 {
+                    return (400, "-".into(), "{\"error\":\"cannot signal init\"}".into());
+                }
+                let sig = match sig_s.as_str() {
+                    "1" | "9" | "15" => sig_s.as_str(),
+                    _ => return (400, "-".into(), "{\"error\":\"unsupported signal\"}".into()),
+                };
+                let _ = run("kill", &[&format!("-{sig}"), &pid.to_string()]);
                 (200, "-".into(), "{\"ok\":true}".into())
             }
             "svcs" => {
-                let list = [
-                    ("dnsmasq", self.store.get("dns.ap") == "1" || self.store.get("sys.mode") == "router", pid_running("dnsmasq")),
-                    ("dropbear", self.store.get("ssh.on") == "1", pid_running("dropbear")),
-                    ("wireguard", self.store.get("wg.on") == "1", wg_running()),
-                    ("usteer", self.store.get("usteer.on") == "1", self.store.get("usteer.on") == "1"),
-                    ("adblock", self.store.get("dns.adblock") == "1", self.store.get("dns.adblock") == "1"),
-                    ("ddns", self.store.get("ddns.on") == "1", self.store.get("ddns.on") == "1"),
-                    ("crond", !self.store.get("cron.jobs").trim().is_empty(), pid_running("crond")),
+                let list: [(&str, bool, Option<u32>); 7] = [
+                    ("dnsmasq", self.store.get("dns.ap") == "1" || self.store.get("sys.mode") == "router", pid_of("dnsmasq")),
+                    ("ax10-dot", self.store.get("dns.mode") != "isp" && (self.store.get("dns.ap") == "1" || self.store.get("sys.mode") == "router"), pid_of("ax10-dot")),
+                    ("dropbear", self.store.get("ssh.on") == "1", pid_of("dropbear")),
+                    ("wireguard", self.store.get("wg.on") == "1", if wg_running() { Some(0) } else { None }),
+                    ("usteer", self.store.get("wifi.usteer") == "1", if self.store.get("wifi.usteer") == "1" { Some(0) } else { None }),
+                    ("adblock", self.store.get("dns.block") == "1", if self.store.get("dns.block") == "1" { Some(0) } else { None }),
+                    ("crond", !self.store.get("cron.jobs").trim().is_empty(), pid_of("crond")),
                 ];
                 let mut out = String::from("[");
-                for (i, (n, en, up)) in list.iter().enumerate() {
+                for (i, (n, en, pid_opt)) in list.iter().enumerate() {
                     if i > 0 { out.push(','); }
-                    out.push_str(&format!("{{\"name\":{},\"enabled\":{},\"running\":{}}}", q(n), en, up));
+                    let up = pid_opt.is_some();
+                    let pid = pid_opt.unwrap_or(0);
+                    out.push_str(&format!(
+                        "{{\"name\":{},\"enabled\":{},\"running\":{},\"up\":{},\"pid\":{pid},\"starts\":0}}",
+                        q(n), en, up, up
+                    ));
                 }
                 out.push(']');
                 (200, "-".into(), out)
@@ -470,13 +627,17 @@ impl App {
                         apply::apply_ssh(&self.store);
                     }
                     "wireguard" => { self.store.set("wg.on", on); apply::apply_wireguard(&self.store); }
-                    "usteer" => { self.store.set("usteer.on", on); }
-                    "adblock" => { self.store.set("dns.adblock", on); apply::apply_dns(&self.store); }
+                    "usteer" => { self.store.set("wifi.usteer", on); }
+                    "adblock" => { self.store.set("dns.block", on); apply::apply_dns(&self.store); }
                     "ddns" => { self.store.set("ddns.on", on); }
-                    "dnsmasq" => { self.store.set("dns.ap", on); apply::apply_dns(&self.store); }
+                    "dnsmasq" | "ax10-dot" => {
+                        if name == "dnsmasq" { self.store.set("dns.ap", on); }
+                        apply::apply_dns(&self.store);
+                    }
+                    "crond" => { apply::apply_cron(&self.store); }
                     _ => {}
                 }
-                let _ = self.store.save();
+                let _ = self.save_and_log("svcact");
                 (200, "-".into(), "{\"ok\":true}".into())
             }
             "wol" => {
@@ -487,37 +648,47 @@ impl App {
                 }
             }
             "ntpnow" => {
-                let s = self.store.get("ntp.servers").split_whitespace().next().unwrap_or("0.pool.ntp.org");
+                let srvs = self.store.list_values("ntp.srv");
+                let s = srvs.first().map(String::as_str).unwrap_or("0.pool.ntp.org");
                 let _ = run("ntpd", &["-n", "-q", "-p", s]);
                 (200, "-".into(), "{\"ok\":true}".into())
             }
             "ddnsnow" => {
                 match apply::run_ddns(&self.store) {
-                    Ok(r) => { self.log(&format!("DDNS: {r}")); (200, "-".into(), "{\"ok\":true}".into()) }
+                    Ok(r) => {
+                        self.last_ddns = Some(Instant::now());
+                        self.log(&format!("DDNS: {r}"));
+                        (200, "-".into(), "{\"ok\":true}".into())
+                    }
                     Err(e) => (400, "-".into(), format!("{{\"error\":{}}}", q(&e))),
                 }
             }
             "dnsblocked" => {
-                let mut out = String::from("[");
+                let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+                let mut order: Vec<String> = Vec::new();
                 if let Ok(lg) = fs::read_to_string("/tmp/dnsmasq.log") {
-                    let mut seen = Vec::new();
                     for line in lg.lines().rev() {
                         if line.contains("config ") && line.contains(" is 0.0.0.0") {
                             let parts: Vec<&str> = line.split_whitespace().collect();
                             if let Some(pos) = parts.iter().position(|&x| x == "config") {
                                 if let Some(dom) = parts.get(pos + 1) {
-                                    if !seen.contains(&dom.to_string()) {
-                                        seen.push(dom.to_string());
-                                        if seen.len() >= 50 { break; }
+                                    let d = (*dom).to_string();
+                                    let entry = counts.entry(d.clone()).or_insert(0);
+                                    if *entry == 0 {
+                                        if order.len() >= 50 { continue; }
+                                        order.push(d);
                                     }
+                                    *entry += 1;
                                 }
                             }
                         }
                     }
-                    for (i, d) in seen.iter().enumerate() {
-                        if i > 0 { out.push(','); }
-                        out.push_str(&format!("{{\"domain\":{}}}", q(d)));
-                    }
+                }
+                let mut out = String::from("[");
+                for (i, d) in order.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    let c = counts.get(d).copied().unwrap_or(1);
+                    out.push_str(&format!("{{\"domain\":{},\"count\":{c},\"ts\":0}}", q(d)));
                 }
                 out.push(']');
                 (200, "-".into(), out)
@@ -525,38 +696,115 @@ impl App {
             "dnsallow" => {
                 let Ok(map) = parse_obj(&text) else { return (400, "-".into(), "{\"error\":\"bad json\"}".into()); };
                 let dom = g(&map, "domain");
-                let mut w = self.store.get("dns.white").to_string();
-                if !dom.is_empty() && !w.lines().any(|l| l.trim() == dom) {
-                    if !w.is_empty() { w.push('\n'); }
-                    w.push_str(&dom);
-                    self.store.set("dns.white", &w);
-                    let _ = self.store.save();
+                if self.store.push_list_unique("dns.allow", &dom, 64) {
+                    let _ = self.save_and_log("dnsallow");
                     apply::apply_dns(&self.store);
                 }
                 (200, "-".into(), "{\"ok\":true}".into())
             }
             "wgkeygen" => {
-                let privk = run("/usr/bin/wg", &["genkey"]).trim().to_string();
-                let child = std::process::Command::new("/usr/bin/wg")
-                    .arg("pubkey")
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .spawn();
-                let pubk = if let Ok(mut c) = child {
-                    if let Some(mut si) = c.stdin.take() { let _ = si.write_all(privk.as_bytes()); }
-                    c.wait_with_output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
-                } else { String::new() };
+                let (privk, pubk) = wg_genkeypair();
                 self.store.set("wg.priv", &privk);
                 self.store.set("wg.pub", &pubk);
-                let _ = self.store.save();
+                let _ = self.save_and_log("wgkeygen");
                 (200, "-".into(), format!("{{\"pub\":{}}}", q(&pubk)))
+            }
+            "wgpeer" => {
+                let Ok(map) = parse_obj(&text) else {
+                    return (400, "-".into(), "{\"error\":\"bad json\"}".into());
+                };
+                if self.store.get("wg.on") != "1" {
+                    return (400, "-".into(), "{\"error\":\"turn the WireGuard server on first\"}".into());
+                }
+                if self.store.get("wg.priv").is_empty() || self.store.get("wg.pub").is_empty() {
+                    let (sk, sp) = wg_genkeypair();
+                    if sk.is_empty() || sp.is_empty() {
+                        return (500, "-".into(), "{\"error\":\"wg key generation failed\"}".into());
+                    }
+                    self.store.set("wg.priv", &sk);
+                    self.store.set("wg.pub", &sp);
+                }
+                let raw_name = g(&map, "name");
+                let name: String = raw_name
+                    .chars()
+                    .filter(|c| !matches!(c, '|' | '\r' | '\n'))
+                    .take(32)
+                    .collect();
+                let name = if name.trim().is_empty() { "peer".into() } else { name.trim().to_string() };
+                let split = g(&map, "split") == "1";
+
+                let wg_addr = if !self.store.get("wg.ip").is_empty() {
+                    self.store.get("wg.ip").to_string()
+                } else {
+                    "10.9.0.1/24".into()
+                };
+                let (srv_ip, srv_pfx) = apply::split_cidr(&wg_addr);
+                let Some((net_prefix, srv_host_s)) = srv_ip.rsplit_once('.') else {
+                    return (400, "-".into(), "{\"error\":\"invalid wg.ip subnet\"}".into());
+                };
+                let srv_host: u32 = srv_host_s.parse().unwrap_or(1);
+                let mut used = vec![srv_host];
+                for rec in self.store.list_values("wg.peer") {
+                    let p: Vec<&str> = rec.split('|').collect();
+                    if p.len() >= 5 {
+                        if let Ok(h) = p[4].parse::<u32>() {
+                            used.push(h);
+                        }
+                    }
+                }
+                let max_host = if srv_pfx >= 24 && srv_pfx < 31 {
+                    ((1u32 << (32 - srv_pfx)) - 1).min(254)
+                } else {
+                    254
+                };
+                let Some(host) = (2..=max_host).find(|h| !used.contains(h)) else {
+                    return (400, "-".into(), "{\"error\":\"the WireGuard network is full\"}".into());
+                };
+                let Some(slot) = (0..16).find(|i| self.store.get(&format!("wg.peer.{i}")).trim().is_empty()) else {
+                    return (400, "-".into(), "{\"error\":\"at most 16 WireGuard devices\"}".into());
+                };
+                let (peer_priv, peer_pub) = wg_genkeypair();
+                if peer_priv.is_empty() || peer_pub.is_empty() {
+                    return (500, "-".into(), "{\"error\":\"wg peer key generation failed\"}".into());
+                }
+                let psk = run("/usr/bin/wg", &["genpsk"]).trim().to_string();
+                self.store.set(&format!("wg.peer.{slot}"), &format!("1|{name}|{peer_pub}|{psk}|{host}"));
+                let res = self.save_and_log("wgpeer");
+                apply::apply_wireguard(&self.store);
+
+                let (lan_ip, lan_pfx) = apply::split_cidr(self.store.get("lan.ip"));
+                let endpoint_host = if !self.store.get("wg.host").is_empty() {
+                    self.store.get("wg.host")
+                } else if !lan_ip.is_empty() {
+                    lan_ip
+                } else {
+                    "YOUR-ADDRESS"
+                };
+                let allowed = if split {
+                    format!("{}, {}", ipv4_net_cidr(lan_ip, lan_pfx), ipv4_net_cidr(srv_ip, srv_pfx))
+                } else {
+                    "0.0.0.0/0, ::/0".into()
+                };
+                let srv_pub = self.store.get("wg.pub");
+                let port = self.store.get("wg.port");
+                let conf = format!(
+                    "[Interface]\nPrivateKey = {peer_priv}\nAddress = {net_prefix}.{host}/32\nDNS = {srv_ip}\n\n[Peer]\nPublicKey = {srv_pub}\nPresharedKey = {psk}\nEndpoint = {endpoint_host}:{port}\nAllowedIPs = {allowed}\nPersistentKeepalive = 25\n"
+                );
+                self.log(&format!("Added WireGuard peer '{name}' ({net_prefix}.{host}/32)"));
+                match res {
+                    Ok(()) => (200, "-".into(), format!("{{\"conf\":{}}}", q(&conf))),
+                    Err(e) => (200, "-".into(), format!("{{\"conf\":{},\"warn\":{}}}", q(&conf), q(&e))),
+                }
             }
             "upload" => {
                 match verify_bcmtag_image(body) {
                     Ok(info) => {
                         self.pending_fw = Some(body.to_vec());
                         self.log(&format!("Firmware verified: {info}"));
-                        (200, "-".into(), format!("{{\"ok\":true,\"info\":{}}}", q(&info)))
+                        (200, "-".into(), format!(
+                            "{{\"ok\":true,\"version\":{},\"signed\":false,\"info\":{}}}",
+                            q(&info), q(&info)
+                        ))
                     }
                     Err(e) => {
                         self.pending_fw = None;
@@ -565,42 +813,73 @@ impl App {
                 }
             }
             "flash" => {
+                let Ok(map) = parse_obj(&text) else {
+                    return (400, "-".into(), "{\"error\":\"bad json\"}".into());
+                };
+                if !self.verify_admin_pw(&g(&map, "password")) {
+                    return (403, "-".into(), "{\"error\":\"wrong admin password\"}".into());
+                }
                 let Some(fw) = self.pending_fw.take() else {
                     return (400, "-".into(), "{\"error\":\"no verified image uploaded\"}".into());
                 };
+                if let Err(e) = verify_bcmtag_image(&fw) {
+                    return (400, "-".into(), format!("{{\"error\":{}}}", q(&e)));
+                }
                 if let Err(e) = fs::write("/tmp/fw_upgrade.bin", &fw) {
                     return (500, "-".into(), format!("{{\"error\":{}}}", q(&e.to_string())));
                 }
                 self.log("Flashing verified os-image via nvrammanager...");
-                // Re-verify before flashing
-                if let Err(e) = verify_bcmtag_image(&fw) {
-                    return (400, "-".into(), format!("{{\"error\":{}}}", q(&e)));
-                }
                 thread::spawn(|| {
                     thread::sleep(Duration::from_millis(500));
-                    let _ = run("nvrammanager", &["-w", "/tmp/fw_upgrade.bin", "-p", "os-image"]);
-                    let _ = run("reboot", &[]);
+                    let ok = sys::run_ok("nvrammanager", &["-w", "/tmp/fw_upgrade.bin", "-p", "os-image"]);
+                    if ok {
+                        let _ = run("reboot", &[]);
+                    } else {
+                        let _ = fs::write("/dev/console", "FLASH ERROR: nvrammanager failed; aborting reboot\n");
+                    }
                 });
                 (200, "-".into(), "{\"ok\":true}".into())
             }
             "backup" => {
-                let data = self.store.serialize();
-                (200, "-".into(), format!("{{\"data\":{}}}", q(&data)))
+                let Ok(map) = parse_obj(&text) else {
+                    return (400, "-".into(), "{\"error\":\"bad json\"}".into());
+                };
+                let pw = g(&map, "password");
+                if pw.len() < 8 {
+                    return (400, "-".into(), "{\"error\":\"backup password must be >= 8 chars\"}".into());
+                }
+                let enc = encrypt_backup(&self.store.serialize(), &pw);
+                (200, "-".into(), format!("{{\"data\":{}}}", q(&enc)))
             }
             "restore" => {
-                let Ok(map) = parse_obj(&text) else { return (400, "-".into(), "{\"error\":\"bad json\"}".into()); };
+                let Ok(map) = parse_obj(&text) else {
+                    return (400, "-".into(), "{\"error\":\"bad json\"}".into());
+                };
+                let pw = g(&map, "password");
                 let data = g(&map, "data");
-                if let Some(body) = data.strip_prefix(store::MAGIC) {
-                    for line in body.lines() {
-                        if let Some((k, v)) = line.split_once('=') {
-                            self.store.set(k, v);
+                let plain = match decrypt_backup(&data, &pw) {
+                    Ok(p) => p,
+                    Err(e) => return (400, "-".into(), format!("{{\"error\":{}}}", q(&e))),
+                };
+                let Some(body) = plain.strip_prefix(store::MAGIC) else {
+                    return (400, "-".into(), "{\"error\":\"invalid backup format\"}".into());
+                };
+                for line in body.lines() {
+                    if let Some((k, v)) = line.split_once('=') {
+                        // Never overwrite auth credentials or device SSH host key from a backup file
+                        if k.starts_with("admin.") || k == "ssh.hostkey" {
+                            continue;
                         }
+                        self.store.set(k, &store::unesc(v));
                     }
-                    let _ = self.store.save();
-                    apply::apply_all(&self.store);
-                    (200, "-".into(), "{\"ok\":true}".into())
-                } else {
-                    (400, "-".into(), "{\"error\":\"invalid backup format\"}".into())
+                }
+                let res = self.save_and_log("restore");
+                apply::apply_all(&self.store);
+                self.leds.invalidate();
+                self.leds.apply(&self.store);
+                match res {
+                    Ok(()) => (200, "-".into(), "{\"ok\":true}".into()),
+                    Err(e) => (500, "-".into(), format!("{{\"error\":{}}}", q(&e))),
                 }
             }
             "reboot" => {
@@ -611,7 +890,14 @@ impl App {
                 (200, "-".into(), "{\"ok\":true}".into())
             }
             "factory" => {
+                let Ok(map) = parse_obj(&text) else {
+                    return (400, "-".into(), "{\"error\":\"bad json\"}".into());
+                };
+                if !self.verify_admin_pw(&g(&map, "password")) {
+                    return (403, "-".into(), "{\"error\":\"wrong admin password\"}".into());
+                }
                 let _ = self.store.factory_reset();
+                self.sessions.clear();
                 thread::spawn(|| {
                     thread::sleep(Duration::from_millis(400));
                     let _ = run("reboot", &[]);
@@ -649,17 +935,14 @@ fn g(map: &BTreeMap<String, String>, k: &str) -> String {
 
 fn parse_cookie(headers: &str) -> String {
     for line in headers.lines() {
-        let lower = line.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("cookie:") {
-            let orig = &line[7..];
-            for part in orig.split(';') {
+        if line.len() > 7 && line[..7].eq_ignore_ascii_case("cookie:") {
+            for part in line[7..].split(';') {
                 if let Some((k, v)) = part.trim().split_once('=') {
                     if k.trim() == "a8s" {
                         return v.trim().to_string();
                     }
                 }
             }
-            let _ = rest;
         }
     }
     String::new()
@@ -677,6 +960,7 @@ fn send_resp(stream: &mut TcpStream, code: u16, ctype: &str, extra: &str, body: 
 
 fn handle_client(mut stream: TcpStream, app: Arc<Mutex<App>>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let mut buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
     let hdr_end = loop {
@@ -712,7 +996,7 @@ fn handle_client(mut stream: TcpStream, app: Arc<Mutex<App>>) {
     let mut body = buf[hdr_end..].to_vec();
     while body.len() < clen {
         match stream.read(&mut tmp) {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => return,
             Ok(n) => body.extend_from_slice(&tmp[..n]),
         }
     }
@@ -765,6 +1049,8 @@ fn main() {
         logs: VecDeque::with_capacity(200),
         pending_fw: None,
         adblock_count: 0,
+        dns_total: 0,
+        dns_blocked: 0,
         last_adblock: None,
         last_ddns: None,
     };
@@ -780,9 +1066,9 @@ fn main() {
         apply::apply_network(&app.store);
         apply::apply_firewall(&app.store);
         sys::apply_zram(&app.store);
-        sys::apply_leds(&app.store);
         let _ = fs::write("/dev/console", format!("ax10 {VERSION}: first-boot UI ready at http://{}/\n", app.store.get("lan.ip")));
     }
+    app.leds.apply(&app.store);
 
     let app = Arc::new(Mutex::new(app));
     let bg = Arc::clone(&app);
@@ -794,10 +1080,11 @@ fn main() {
             let mut a = bg.lock().unwrap();
             let a_ref = &mut *a;
             a_ref.leds.apply(&a_ref.store);
-            let uen = a.store.get("usteer.on") == "1" || a.store.get("wifi.usteer") == "1";
+            let uen = a.store.get("wifi.usteer") == "1";
             if uen {
-                let s2 = a.store.get("wifi.2.ssid").to_string();
-                let s5 = a.store.get("wifi.5.ssid").to_string();
+                let s2 = a.store.get("wifi.ssid").to_string();
+                let s5_raw = a.store.get("wifi.ssid5");
+                let s5 = if s5_raw.is_empty() { s2.clone() } else { s5_raw.to_string() };
                 let filter = if !s2.is_empty() { s2.clone() } else { s5.clone() };
                 a.usteer.poll(Duration::from_secs(45), &filter);
                 if a.usteer.send_due(Duration::from_secs(5)) {
@@ -842,9 +1129,12 @@ fn main() {
             let mode = a.store.get("sys.mode").to_string();
             let iface = if mode == "router" { "eth0" } else { "br-lan" };
             a.stats.sample(iface);
+            let (dt, db) = dns_log_counts();
+            a.dns_total = dt;
+            a.dns_blocked = db;
 
             // Daily Adblock sync
-            if a.store.get("dns.adblock") == "1" {
+            if a.store.get("dns.block") == "1" {
                 let due = a.last_adblock.map(|t| t.elapsed() >= Duration::from_secs(86400)).unwrap_or(true);
                 if due {
                     a.last_adblock = Some(Instant::now());
@@ -861,8 +1151,8 @@ fn main() {
             }
             // Periodic DDNS
             if a.store.get("ddns.on") == "1" {
-                let iv: u64 = a.store.get("ddns.interval").parse().unwrap_or(1800).max(300);
-                let due = a.last_ddns.map(|t| t.elapsed() >= Duration::from_secs(iv)).unwrap_or(true);
+                let mins: u64 = a.store.get("ddns.int").parse().unwrap_or(30).clamp(5, 1440);
+                let due = a.last_ddns.map(|t| t.elapsed() >= Duration::from_secs(mins * 60)).unwrap_or(true);
                 if due {
                     a.last_ddns = Some(Instant::now());
                     let st_clone = Store { map: a.store.map.clone(), saved: a.store.saved };

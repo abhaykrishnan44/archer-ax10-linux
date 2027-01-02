@@ -197,6 +197,7 @@ impl Usteer {
 
     /// Compute `SET_NEIGHBOR` / `REMOVE_NEIGHBOR` commands needed for `ifname`.
     /// Only returns deltas when a neighbor is added, changed, or removed.
+    #[cfg(test)]
     pub fn diff_neighbors(
         &mut self,
         ifname: &str,
